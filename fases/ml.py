@@ -6,7 +6,8 @@ Métrica de selección: RMSE (regresión) / F1 macro (clasificación).
 """
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer
+from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
+from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.ensemble import (HistGradientBoostingClassifier, HistGradientBoostingRegressor,
                               RandomForestClassifier, RandomForestRegressor)
 from sklearn.linear_model import LinearRegression, LogisticRegression
@@ -19,11 +20,15 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC, SVR
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
+from fases.particion import COL_PARTICION
+
 MAX_CLASES = 10        # numérica con ≤ 10 valores únicos → se sugiere clasificación
 TEST_SIZE = 0.2
 N_FOLDS = 5
 SEMILLA = 0
 MAX_FILAS_SVM = 10_000  # SVM escala mal (O(n²)); por encima se omite
+REFERENCIA = "Referencia (dummy)"  # baseline: media / clase mayoritaria; nunca puede ganar
+MARGEN_BASELINE = 0.05  # el ganador debe mejorar la referencia al menos un 5 %
 
 
 # ---------- Tipo de problema ----------
@@ -56,14 +61,19 @@ def columnas_fecha(df: pd.DataFrame) -> list[str]:
 
 
 # ---------- Preparación ----------
-def preparar_xy(df: pd.DataFrame, target: str) -> tuple[pd.DataFrame, pd.Series]:
-    """Separa X / y. Las fechas se convierten en año, mes y día de la semana."""
+def preparar_xy(df: pd.DataFrame, target: str) -> tuple[pd.DataFrame, pd.Series, pd.Series | None]:
+    """Separa X / y / partición. Las fechas se convierten en año, mes y día de la semana.
+
+    Se quitan de X: la partición y `<target>_outlier` (se calculó a partir del objetivo:
+    usarla como feature filtraría el resultado)."""
     datos = df.dropna(subset=[target])
-    X = datos.drop(columns=[target]).copy()
+    particion = datos[COL_PARTICION] if COL_PARTICION in datos else None
+    fuera = [c for c in (target, COL_PARTICION, f"{target}_outlier") if c in datos]
+    X = datos.drop(columns=fuera).copy()
     for c in columnas_fecha(X):
         X[f"{c}_anio"], X[f"{c}_mes"], X[f"{c}_dia_semana"] = X[c].dt.year, X[c].dt.month, X[c].dt.dayofweek
         X = X.drop(columns=c)
-    return X, datos[target]
+    return X, datos[target], particion
 
 
 def preprocesador(X: pd.DataFrame) -> ColumnTransformer:
@@ -78,11 +88,19 @@ def preprocesador(X: pd.DataFrame) -> ColumnTransformer:
     ])
 
 
-def separar(X: pd.DataFrame, y: pd.Series, tipo: str):
-    """Train/test 80/20 y el splitter de CV, compartido por clásicos y red neuronal."""
-    estratificar = tipo == "clasificacion" and y.value_counts().min() >= N_FOLDS
-    X_tr, X_te, y_tr, y_te = train_test_split(
-        X, y, test_size=TEST_SIZE, random_state=SEMILLA, stratify=y if estratificar else None)
+def separar(X: pd.DataFrame, y: pd.Series, tipo: str, particion: pd.Series | None = None):
+    """Train/test y el splitter de CV, compartido por clásicos y red neuronal.
+
+    Si los datos traen la partición de la Fase 1 se respeta: es el mismo test que no se usó
+    para reparar los datos. Si no (datos antiguos), corte aleatorio 80/20."""
+    if particion is not None:
+        es_test = particion == "test"
+        X_tr, X_te, y_tr, y_te = X[~es_test], X[es_test], y[~es_test], y[es_test]
+    else:
+        estrat = tipo == "clasificacion" and y.value_counts().min() >= 2
+        X_tr, X_te, y_tr, y_te = train_test_split(
+            X, y, test_size=TEST_SIZE, random_state=SEMILLA, stratify=y if estrat else None)
+    estratificar = tipo == "clasificacion" and y_tr.value_counts().min() >= N_FOLDS
     cv = (StratifiedKFold if estratificar else KFold)(N_FOLDS, shuffle=True, random_state=SEMILLA)
     return X_tr, X_te, y_tr, y_te, cv
 
@@ -96,7 +114,9 @@ def modelos_clasicos(tipo: str, n_filas: int) -> dict:
             "Random Forest": RandomForestRegressor(random_state=SEMILLA, n_jobs=-1),
             "Gradient Boosting": HistGradientBoostingRegressor(random_state=SEMILLA),
             "KNN": KNeighborsRegressor(),
-            "SVM": SVR(),
+            # SVR usa un margen epsilon absoluto: sin escalar el objetivo no aprende nada
+            "SVM": TransformedTargetRegressor(SVR(), transformer=StandardScaler()),
+            REFERENCIA: DummyRegressor(strategy="mean"),
         }
     else:
         modelos = {
@@ -106,6 +126,7 @@ def modelos_clasicos(tipo: str, n_filas: int) -> dict:
             "Gradient Boosting": HistGradientBoostingClassifier(random_state=SEMILLA),
             "KNN": KNeighborsClassifier(),
             "SVM": SVC(),
+            REFERENCIA: DummyClassifier(strategy="most_frequent"),
         }
     if n_filas > MAX_FILAS_SVM:
         modelos.pop("SVM")
@@ -146,7 +167,8 @@ def evaluar_clasicos(X_tr, y_tr, tipo: str, cv, progreso=None) -> tuple[pd.DataF
         pipe = Pipeline([("prep", preprocesador(X_tr)), ("modelo", modelo)])
         scores = cross_val_score(pipe, X_tr, y_tr, cv=cv, scoring=scoring, n_jobs=-1)
         scores = -scores if scoring.startswith("neg_") else scores
-        filas.append({"modelo": nombre, "familia": "clásico",
+        familia = "referencia" if nombre == REFERENCIA else "clásico"
+        filas.append({"modelo": nombre, "familia": familia,
                       "cv_media": float(scores.mean()), "cv_std": float(scores.std())})
         pipelines[nombre] = pipe
         if progreso:
@@ -156,3 +178,19 @@ def evaluar_clasicos(X_tr, y_tr, tipo: str, cv, progreso=None) -> tuple[pd.DataF
 
 def ordenar_resultados(resultados: pd.DataFrame, tipo: str) -> pd.DataFrame:
     return resultados.sort_values("cv_media", ascending=mejor_es_menor(tipo)).reset_index(drop=True)
+
+
+def elegir_ganador(tabla: pd.DataFrame, tipo: str) -> dict:
+    """El mejor modelo que no sea la referencia, y si la supera con margen suficiente."""
+    candidatos = tabla[tabla["familia"] != "referencia"]
+    mejor = candidatos.iloc[0]
+    ref = tabla.loc[tabla["familia"] == "referencia", "cv_media"]
+    if ref.empty:
+        return {"ganador": mejor["modelo"], "supera_referencia": None, "mejora_vs_referencia": None}
+    ref = float(ref.iloc[0])
+    if mejor_es_menor(tipo):
+        mejora = (ref - mejor["cv_media"]) / ref if ref else 0.0
+    else:
+        mejora = (mejor["cv_media"] - ref) / ref if ref else float(mejor["cv_media"] > 0)
+    return {"ganador": mejor["modelo"], "supera_referencia": bool(mejora >= MARGEN_BASELINE),
+            "mejora_vs_referencia": float(mejora)}

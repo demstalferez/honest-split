@@ -23,6 +23,7 @@ TEST_SIZE = 0.2
 SEMILLA = 0
 UMBRAL_FUERZA = 0.6   # fuerza estacional STL (0–1)
 UMBRAL_ACF = 0.3      # autocorrelación en el lag estacional
+MARGEN_REFERENCIA = 0.05  # el ganador debe mejorar la mejor referencia al menos un 5 %
 MAX_PERIODO_SARIMA = 24  # periodos mayores (p. ej. 52 semanal) hacen SARIMA inviable
 
 # frecuencia pandas → (periodo estacional, horizonte por defecto)
@@ -88,6 +89,11 @@ def describir_arima(modelo) -> dict:
 
 
 # ---------- NeuralProphet ----------
+def _a_df(s: pd.Series) -> pd.DataFrame:
+    """NeuralProphet exige columnas 'ds' (fecha) e 'y'."""
+    return pd.DataFrame({"ds": s.index, "y": s.to_numpy()})
+
+
 def ajustar_neuralprophet(train: pd.Series, freq: str):
     from neuralprophet import NeuralProphet, set_log_level, set_random_seed  # import lento
     from neuralprophet.logger import MetricsLogger
@@ -99,14 +105,14 @@ def ajustar_neuralprophet(train: pd.Series, freq: str):
         warnings.simplefilter("ignore")
         modelo = NeuralProphet(trainer_config={"default_root_dir": tmp})
         modelo.metrics_logger = MetricsLogger(save_dir=tmp)  # por defecto usa os.getcwd()
-        modelo.fit(train.reset_index(), freq=freq, progress=None)
+        modelo.fit(_a_df(train), freq=freq, progress=None)
     return modelo
 
 
 def predecir_neuralprophet(modelo, historia: pd.Series, periodos: int) -> np.ndarray:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        futuro = modelo.make_future_dataframe(historia.reset_index(), periods=periodos)
+        futuro = modelo.make_future_dataframe(_a_df(historia), periods=periodos)
         return modelo.predict(futuro)["yhat1"].to_numpy()[-periodos:]
 
 
@@ -134,9 +140,30 @@ def evaluar(s: pd.Series, freq: str, progreso=None) -> dict:
     resultados.append({"modelo": "NeuralProphet", **_metricas(test, preds["NeuralProphet"]),
                        "parametros": {}})
 
+    # Referencias: si un modelo no mejora esto, no aporta nada. Nunca pueden ganar.
+    for nombre, pred in predicciones_referencia(train, n_test, estac).items():
+        preds[nombre] = pred
+        resultados.append({"modelo": nombre, **_metricas(test, pred), "parametros": {}})
+
     tabla = pd.DataFrame(resultados).sort_values("RMSE").reset_index(drop=True)
+    tabla.insert(1, "familia", np.where(tabla["modelo"].str.startswith("Naive"), "referencia", "modelo"))
+    modelos = tabla[tabla["familia"] == "modelo"]
+    ganador = modelos.iloc[0]
+    mejor_ref = float(tabla.loc[tabla["familia"] == "referencia", "RMSE"].min())
+    mejora = (mejor_ref - ganador["RMSE"]) / mejor_ref if mejor_ref else 0.0
     return {"estacionalidad": estac, "n_test": n_test, "tabla": tabla,
-            "ganador": tabla.loc[0, "modelo"], "test": test, "predicciones_test": preds}
+            "ganador": ganador["modelo"], "supera_referencia": bool(mejora >= MARGEN_REFERENCIA),
+            "mejora_vs_referencia": float(mejora), "test": test, "predicciones_test": preds}
+
+
+def predicciones_referencia(train: pd.Series, n: int, estac: dict) -> dict[str, np.ndarray]:
+    """Naive: repite el último valor. Naive estacional: repite el último ciclo completo."""
+    refs = {"Naive (último valor)": np.repeat(train.iloc[-1], n)}
+    m = estac["periodo"]
+    if m > 1 and len(train) >= m:
+        ciclo = train.iloc[-m:].to_numpy()
+        refs["Naive estacional"] = np.resize(ciclo, n)
+    return refs
 
 
 def reentrenar_y_predecir(s: pd.Series, freq: str, ganador: str, estac: dict, horizonte: int):

@@ -25,8 +25,9 @@ def comprobar_distribucion(serie: pd.Series, alfa: float = 0.05) -> dict:
 
 
 # ---------- Outliers ----------
-def limites_outliers(serie: pd.Series, metodo: str) -> tuple[float, float]:
-    x = serie.dropna()
+def limites_outliers(serie: pd.Series, metodo: str, train: pd.Series | None = None) -> tuple[float, float]:
+    """Límites calculados solo con las filas de train (si se indican) y aplicables a todas."""
+    x = (serie[train] if train is not None else serie).dropna()
     if metodo == "iqr":
         q1, q3 = x.quantile([0.25, 0.75])
         iqr = q3 - q1
@@ -37,28 +38,36 @@ def limites_outliers(serie: pd.Series, metodo: str) -> tuple[float, float]:
     raise ValueError(f"Método desconocido: {metodo}")
 
 
-def detectar_outliers(serie: pd.Series, metodo: str) -> pd.Series:
+def detectar_outliers(serie: pd.Series, metodo: str, train: pd.Series | None = None) -> pd.Series:
     """Máscara booleana de outliers univariantes (IQR o Z-score)."""
-    bajo, alto = limites_outliers(serie, metodo)
+    bajo, alto = limites_outliers(serie, metodo, train)
     return (serie < bajo) | (serie > alto)
 
 
-def detectar_outliers_isolation_forest(df: pd.DataFrame, columnas: list[str],
+def detectar_outliers_isolation_forest(df: pd.DataFrame, columnas: list[str], train: pd.Series | None = None,
                                        contaminacion: float | str = "auto") -> pd.Series:
-    """Máscara de outliers multivariantes. Las filas con nulos no se evalúan (False)."""
+    """Máscara de outliers multivariantes: se ajusta en train y se evalúa en todas las filas.
+    Las filas con nulos no se evalúan (False)."""
     datos = df[columnas].dropna()
     mascara = pd.Series(False, index=df.index)
-    if datos.empty:
+    entreno = datos if train is None else datos[train.loc[datos.index]]
+    if entreno.empty:
         return mascara
-    modelo = IsolationForest(contamination=contaminacion, random_state=0)
-    mascara.loc[datos.index] = modelo.fit_predict(datos) == -1
+    modelo = IsolationForest(contamination=contaminacion, random_state=0).fit(entreno)
+    mascara.loc[datos.index] = modelo.predict(datos) == -1
     return mascara
 
 
 def tratar_outliers(df: pd.DataFrame, columna: str, mascara: pd.Series, accion: str,
-                    limites: tuple[float, float] | None = None) -> pd.DataFrame:
-    """Aplica la acción que el usuario eligió en la app."""
+                    limites: tuple[float, float] | None = None,
+                    train: pd.Series | None = None) -> pd.DataFrame:
+    """Aplica la acción que el usuario eligió en la app.
+
+    "eliminar" solo quita filas de train: quitar filas del test sería elegir a mano
+    con qué se evalúa el modelo. Recortar y marcar sí se aplican a todo (son transformaciones)."""
     df = df.copy()
+    if train is not None and accion == "eliminar":
+        mascara = mascara & train
     if accion == "recortar":
         if limites is None:
             raise ValueError("Recortar necesita límites (no disponible con Isolation Forest)")
@@ -81,7 +90,7 @@ def _es_numerica(serie: pd.Series) -> bool:
     return pd.api.types.is_numeric_dtype(serie) and not pd.api.types.is_bool_dtype(serie)
 
 
-def plan_nulos(df: pd.DataFrame) -> pd.DataFrame:
+def plan_nulos(df: pd.DataFrame, excluir: list[str] = (), train: pd.Series | None = None) -> pd.DataFrame:
     """Para cada columna con nulos: porcentaje y estrategia según el umbral del 6 %.
 
     < 6 %  → media / mediana (numérica) o moda (categórica)
@@ -89,13 +98,16 @@ def plan_nulos(df: pd.DataFrame) -> pd.DataFrame:
              para no concentrar todos los huecos en una sola categoría.
     """
     filas = []
+    train = train if train is not None else pd.Series(True, index=df.index)
     for col in df.columns:
+        if col in excluir:  # el objetivo nunca se imputa: sus nulos se descartan en la Fase 3
+            continue
         pct = df[col].isna().mean()
         if pct == 0:
             continue
         numerica = _es_numerica(df[col])
         if pct < UMBRAL_NULOS:
-            estrategia = _estadistico_simple(df[col]) if numerica else "moda"
+            estrategia = _estadistico_simple(df.loc[train, col]) if numerica else "moda"
         else:
             estrategia = "knn_regresion" if numerica else "knn_clasificacion"
         filas.append({"columna": col, "pct_nulos": round(pct * 100, 2), "estrategia": estrategia})
@@ -107,16 +119,18 @@ def _estadistico_simple(serie: pd.Series) -> str:
     return "media" if abs(serie.skew()) < 0.5 else "mediana"
 
 
-def _matriz_features(df: pd.DataFrame, objetivo: str) -> pd.DataFrame:
-    """Resto de columnas como features: numéricas escaladas, categóricas one-hot.
+def _matriz_features(df: pd.DataFrame, col: str, train: pd.Series, excluir: list[str]) -> pd.DataFrame:
+    """Resto de columnas como features (sin la columna a imputar ni las excluidas, p. ej. el objetivo):
+    numéricas escaladas, categóricas one-hot. Medianas y escalado se ajustan solo con train.
     Los nulos de las features se rellenan provisionalmente (solo para medir distancias)."""
-    otras = df.drop(columns=[objetivo])
+    otras = df.drop(columns=[col, *[c for c in excluir if c in df]])
     num = [c for c in otras.columns if _es_numerica(otras[c])]
     cat = [c for c in otras.columns if c not in num and not pd.api.types.is_datetime64_any_dtype(otras[c])]
     partes = []
     if num:
-        x = otras[num].fillna(otras[num].median())
-        partes.append(pd.DataFrame(StandardScaler().fit_transform(x), columns=num, index=df.index))
+        x = otras[num].fillna(otras.loc[train, num].median())
+        escala = StandardScaler().fit(x[train])
+        partes.append(pd.DataFrame(escala.transform(x), columns=num, index=df.index))
     if cat:
         partes.append(pd.get_dummies(otras[cat].astype("string"), dtype=float))
     return pd.concat(partes, axis=1) if partes else pd.DataFrame(index=df.index)
@@ -158,35 +172,42 @@ def elegir_k_codo(X: pd.DataFrame, y: pd.Series, numerica: bool) -> dict:
     return {"k": _punto_codo(ks, errores), "ks": ks, "errores": errores}
 
 
-def imputar_knn(df: pd.DataFrame, col: str) -> tuple[pd.Series, dict]:
+def imputar_knn(df: pd.DataFrame, col: str, train: pd.Series, excluir: list[str]) -> tuple[pd.Series, dict]:
+    """El KNN se entrena con las filas de train que tienen el valor (copia limpia de train)
+    y rellena los nulos de TODAS las filas, también las de test, sin haberlas visto."""
     numerica = _es_numerica(df[col])
-    X = _matriz_features(df, col)
+    X = _matriz_features(df, col, train, excluir)
     nulos = df[col].isna()
-    if X.shape[1] == 0 or (~nulos).sum() < 10:
+    conocidos_train = train & ~nulos
+    if X.shape[1] == 0 or conocidos_train.sum() < 10:
         # sin features o pocos datos: no hay vecindad posible
-        relleno = df[col].median() if numerica else df[col].mode().iloc[0]
+        relleno = df.loc[train, col].median() if numerica else df.loc[train, col].mode().iloc[0]
         return df[col].fillna(relleno), {"fallback": "mediana" if numerica else "moda"}
-    y = df.loc[~nulos, col] if numerica else df.loc[~nulos, col].astype(str)
-    codo = elegir_k_codo(X[~nulos], y, numerica)
-    modelo = _modelo_knn(numerica, codo["k"]).fit(X[~nulos], y)
+    y = df.loc[conocidos_train, col] if numerica else df.loc[conocidos_train, col].astype(str)
+    codo = elegir_k_codo(X[conocidos_train], y, numerica)
+    modelo = _modelo_knn(numerica, codo["k"]).fit(X[conocidos_train], y)
     serie = df[col].copy()
     serie.loc[nulos] = modelo.predict(X[nulos])
     return serie, codo
 
 
-def imputar_nulos(df: pd.DataFrame, plan: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    """Devuelve el df imputado y el detalle por columna (curvas del codo) para la auditoría."""
+def imputar_nulos(df: pd.DataFrame, plan: pd.DataFrame, train: pd.Series | None = None,
+                  excluir: list[str] = ()) -> tuple[pd.DataFrame, dict]:
+    """Rellena según el plan. Todos los valores de relleno (media, mediana, moda, KNN) se
+    aprenden SOLO de train y se aplican a train y test. `excluir` (objetivo y partición)
+    nunca se usa como feature. Devuelve el df y el detalle por columna para la auditoría."""
     df = df.copy()
+    train = train if train is not None else pd.Series(True, index=df.index)
+    excluir = list(excluir)
     detalle = {}
     for _, fila in plan.iterrows():
         col, est = fila["columna"], fila["estrategia"]
-        if est == "media":
-            df[col] = df[col].fillna(df[col].mean())
-        elif est == "mediana":
-            df[col] = df[col].fillna(df[col].median())
-        elif est == "moda":
-            df[col] = df[col].fillna(df[col].mode().iloc[0])
+        base = df.loc[train, col]
+        if est in ("media", "mediana", "moda"):
+            valor = {"media": base.mean, "mediana": base.median, "moda": lambda: base.mode().iloc[0]}[est]()
+            df[col] = df[col].fillna(valor)
+            detalle[col] = {"estrategia": est, "valor": valor}
     # KNN al final, para que use como features las columnas ya reparadas
     for col in plan.loc[plan["estrategia"].str.startswith("knn"), "columna"]:
-        df[col], detalle[col] = imputar_knn(df, col)
+        df[col], detalle[col] = imputar_knn(df, col, train, excluir)
     return df, detalle

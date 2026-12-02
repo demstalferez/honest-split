@@ -9,7 +9,7 @@ import streamlit as st
 
 from core import db
 from core.auditoria import Auditoria
-from fases import eda, ml
+from fases import eda, ml, particion
 from fases import preprocesamiento as pre
 
 st.set_page_config(page_title="Pipeline de datos", layout="wide")
@@ -45,6 +45,7 @@ def fase_preprocesamiento():
         ss.df = db.leer_tabla(tabla)
         ss.auditoria = Auditoria(nombre=tabla)
         ss.codos = {}
+        ss.pop("config", None)
         ss.auditoria.registrar("preprocesamiento", "carga",
                                {"tabla": tabla, "filas": len(ss.df), "columnas": list(ss.df.columns)})
     if not requiere_datos():
@@ -54,14 +55,43 @@ def fase_preprocesamiento():
     st.dataframe(df.head(50), width="stretch")
     st.caption(f"{len(df)} filas · {df.shape[1]} columnas")
 
+    # --- Objetivo y corte train/test (antes de reparar nada) ---
+    st.subheader("Objetivo y corte train/test")
+    if "config" not in ss:
+        st.caption("Se fija antes de reparar los datos: los límites de outliers, las medias y el KNN de "
+                   "nulos aprenden solo de train, y el objetivo nunca se usa para reparar otras columnas. "
+                   "Así las métricas de la Fase 3 sobre test son honestas.")
+        fechas = ml.columnas_fecha(df)
+        target = st.selectbox("Variable objetivo", [c for c in df.columns if c not in fechas])
+        sin_fecha = "(ninguna: corte aleatorio)"
+        col_fecha = st.selectbox("Corte temporal por fecha (para forecasting o datos ordenados en el tiempo)",
+                                 [sin_fecha, *fechas])
+        if st.button("Fijar objetivo y corte", type="primary"):
+            col_fecha = None if col_fecha == sin_fecha else col_fecha
+            sug = ml.sugerir_problema(df, target)
+            ss.df[particion.COL_PARTICION], detalle = particion.crear_particion(
+                df, target, col_fecha, estratificar=sug["sugerencia"] == "clasificacion")
+            ss.config = {"target": target, "col_fecha": col_fecha}
+            ss.auditoria.registrar("preprocesamiento", "particion", detalle)
+            st.rerun()
+        return
+    cfg = ss.config
+    n_test = int((df[particion.COL_PARTICION] == "test").sum())
+    st.write(f"Objetivo: **{cfg['target']}** · corte "
+             f"{'temporal por ' + cfg['col_fecha'] if cfg['col_fecha'] else 'aleatorio'} · "
+             f"train {len(df) - n_test} / test {n_test} filas")
+    train = particion.mascara_train(df)
+    excluir = [cfg["target"], particion.COL_PARTICION]
+
     # --- Outliers ---
     st.subheader("Outliers")
-    numericas = eda.tipos_variables(df)["numericas"]
+    st.caption("Límites calculados solo con train. «eliminar» solo quita filas de train: el test no se toca.")
+    numericas = [c for c in eda.tipos_variables(df)["numericas"] if c not in excluir[1:]]
     if not numericas:
         st.write("No hay columnas numéricas.")
     else:
         col = st.selectbox("Columna", numericas)
-        dist = pre.comprobar_distribucion(df[col])
+        dist = pre.comprobar_distribucion(df.loc[train, col])
         st.write(f"Normal: **{dist['normal']}** · p-valor Shapiro: {dist['p_valor']} · "
                  f"asimetría: {dist['asimetria']} → sugerido **{dist['metodo_sugerido'].upper()}**")
 
@@ -69,32 +99,39 @@ def fase_preprocesamiento():
         metodo = st.radio("Método", metodos, index=metodos.index(dist["metodo_sugerido"]), horizontal=True)
         limites = None
         if metodo == "isolation_forest":
-            mascara = pre.detectar_outliers_isolation_forest(df, numericas)
+            feats = [c for c in numericas if c != cfg["target"]]
+            mascara = pre.detectar_outliers_isolation_forest(df, feats, train)
         else:
-            limites = pre.limites_outliers(df[col], metodo)
-            mascara = pre.detectar_outliers(df[col], metodo)
-        st.write(f"Outliers detectados: **{int(mascara.sum())}**" +
+            limites = pre.limites_outliers(df[col], metodo, train)
+            mascara = pre.detectar_outliers(df[col], metodo, train)
+        st.write(f"Outliers detectados: **{int(mascara.sum())}** "
+                 f"({int((mascara & train).sum())} en train)" +
                  (f" · límites: {limites[0]:.3f} – {limites[1]:.3f}" if limites else ""))
 
         acciones = [a for a in pre.ACCIONES_OUTLIERS if not (a == "recortar" and limites is None)]
         accion = st.radio("Acción", acciones, horizontal=True)
         if st.button("Aplicar a outliers"):
-            ss.df = pre.tratar_outliers(df, col, mascara, accion, limites)
+            antes = len(df)
+            ss.df = pre.tratar_outliers(df, col, mascara, accion, limites, train)
             ss.auditoria.registrar("preprocesamiento", "outliers",
                                    {"columna": col, "distribucion": dist, "metodo": metodo,
-                                    "limites": limites, "n_outliers": int(mascara.sum()), "accion": accion})
+                                    "limites": limites, "n_outliers": int(mascara.sum()),
+                                    "n_outliers_train": int((mascara & train).sum()), "accion": accion,
+                                    "filas_eliminadas": antes - len(ss.df)})
             st.rerun()
 
     # --- Nulos ---
     st.subheader(f"Nulos (umbral {pre.UMBRAL_NULOS:.0%} por columna)")
-    plan = pre.plan_nulos(ss.df)
+    st.caption("Los valores de relleno y el KNN se aprenden solo con train (sin el objetivo) y "
+               "rellenan train y test. Los nulos del objetivo no se imputan: esas filas se descartan en la Fase 3.")
+    plan = pre.plan_nulos(ss.df, excluir, particion.mascara_train(ss.df))
     if plan.empty:
         st.success("No hay nulos.")
     else:
         st.dataframe(plan, width="stretch")
         if st.button("Imputar nulos"):
             with st.spinner("Buscando k por la regla del codo..."):
-                ss.df, ss.codos = pre.imputar_nulos(ss.df, plan)
+                ss.df, ss.codos = pre.imputar_nulos(ss.df, plan, particion.mascara_train(ss.df), excluir)
             ss.auditoria.registrar("preprocesamiento", "nulos",
                                    {"plan": plan.to_dict("records"), "knn": ss.codos})
             st.rerun()
@@ -105,7 +142,7 @@ def fase_preprocesamiento():
                           title=f"Regla del codo · {col} → k = {c['k']}")
             fig.add_vline(x=c["k"], line_dash="dash")
             st.plotly_chart(fig, width="stretch")
-        else:
+        elif "fallback" in c:
             st.caption(f"{col}: sin vecindad posible, se usó {c['fallback']}")
 
     # --- Guardar ---
@@ -122,7 +159,7 @@ def fase_eda():
     st.header("Fase 2 · EDA")
     if not requiere_datos():
         return
-    df = ss.df
+    df = ss.df.drop(columns=[particion.COL_PARTICION], errors="ignore")
     st.dataframe(eda.resumen(df), width="stretch")
 
     tipos = eda.tipos_variables(df)
@@ -141,8 +178,12 @@ def fase_ml():
     if not requiere_datos():
         return
     df = ss.df
-    target = st.selectbox("Variable objetivo", df.columns)
-    sug = ml.sugerir_problema(df, target)
+    if "config" not in ss:
+        st.info("Primero fija el objetivo y el corte train/test en la Fase 1.")
+        return
+    target = ss.config["target"]
+    st.write(f"Variable objetivo: **{target}** (fijada en la Fase 1 junto con el corte train/test)")
+    sug = ml.sugerir_problema(df.drop(columns=[particion.COL_PARTICION]), target)
     st.write(f"Sugerencia: **{sug['sugerencia']}** ({sug['motivo']})")
     tipo = st.radio("Confirma el tipo de problema", sug["opciones"],
                     index=sug["opciones"].index(sug["sugerencia"]), horizontal=True)
@@ -174,6 +215,8 @@ def ml_supervisado(df, target, tipo, sug):
         ss.auditoria.registrar("ml", "entrenamiento", {
             "tipo": tipo, "target": target, "metrica": r["metrica"], "tamanos": r["tamanos"],
             "comparativa_cv": r["tabla"].to_dict("records"), "ganador": r["ganador"],
+            "particion": r["particion"], "supera_referencia": r["supera_referencia"],
+            "mejora_vs_referencia": r["mejora_vs_referencia"],
             "metricas_test": r["metricas_test"], "modelo_guardado": r["rutas"],
             "tabla_predicciones": r["tabla_predicciones"]})
         ss.res_sup = r
@@ -182,9 +225,13 @@ def ml_supervisado(df, target, tipo, sug):
     if not r or r["target"] != target or r["tipo"] != tipo:
         return
     st.subheader(f"Ganador: {r['ganador']}")
+    if r.get("supera_referencia") is False:
+        st.warning(f"El ganador apenas mejora la referencia (dummy): {r['mejora_vs_referencia']:+.1%} en "
+                   f"{r['metrica']}. Con estas features el modelo no aporta mucho más que predecir "
+                   f"{'la media' if tipo == 'regresion' else 'la clase mayoritaria'}.")
     st.dataframe(r["tabla"].rename(columns={"cv_media": f"{r['metrica']} (CV)", "cv_std": "desv."}),
                  width="stretch")
-    st.write("**Test (20 % reservado):** " +
+    st.write(f"**Test ({r['tamanos']['test']} filas, partición {r['particion']}):** " +
              " · ".join(f"{k}: {v:.4f}" for k, v in r["metricas_test"].items()))
     p = r["predicciones"]
     if tipo == "regresion":
@@ -202,7 +249,11 @@ def ml_supervisado(df, target, tipo, sug):
 
 def ml_forecasting(df, target):
     from fases import forecasting as fc  # statsmodels/pmdarima solo si se usa
-    col_fecha = st.selectbox("Columna de fecha (índice)", ml.columnas_fecha(df.drop(columns=[target])))
+    fechas = ml.columnas_fecha(df.drop(columns=[target]))
+    col_fecha = ss.config["col_fecha"] or st.selectbox("Columna de fecha (índice)", fechas)
+    if not ss.config["col_fecha"]:
+        st.warning("El corte de la Fase 1 fue aleatorio: la reparación de nulos pudo usar información "
+                   "del tramo final de la serie. Para forecasting, fija un corte temporal en la Fase 1.")
     serie, freq = fc.preparar_serie(df, col_fecha, target)
     periodo, horizonte_def = fc.info_frecuencia(freq)
     st.caption(f"Frecuencia detectada: **{freq}** · {len(serie)} puntos · periodo estacional {periodo}")
@@ -229,6 +280,7 @@ def ml_forecasting(df, target):
             "target": target, "fecha": col_fecha, "frecuencia": freq, "puntos": len(serie),
             "estacionalidad": ev["estacionalidad"], "n_test": ev["n_test"],
             "comparativa_test": ev["tabla"].to_dict("records"), "ganador": ev["ganador"],
+            "supera_referencia": ev["supera_referencia"], "mejora_vs_referencia": ev["mejora_vs_referencia"],
             "horizonte": horizonte, "modelo_guardado": ruta, "tabla_predicciones": tabla_pred})
         ss.res_fc = {**ev, "target": target, "serie": serie, "futuro": futuro, "ruta": ruta,
                      "tabla_pred": tabla_pred}
@@ -238,6 +290,10 @@ def ml_forecasting(df, target):
         return
     e = r["estacionalidad"]
     st.subheader(f"Ganador: {r['ganador']}")
+    if not r["supera_referencia"]:
+        st.warning(f"El ganador no mejora claramente a la mejor referencia naive "
+                   f"({r['mejora_vs_referencia']:+.1%} en RMSE): la serie puede ser difícil de predecir "
+                   f"más allá de repetir el último valor o el último ciclo.")
     st.write(f"Estacional: **{e['estacional']}** · fuerza STL {e['fuerza_stl']} · ACF(lag {e['periodo']}) "
              f"{e['acf_periodo']}" + (f" · {e['motivo']}" if e.get("motivo") else ""))
     st.dataframe(r["tabla"], width="stretch")
