@@ -12,8 +12,9 @@ from sklearn.impute import SimpleImputer
 from sklearn.ensemble import (HistGradientBoostingClassifier, HistGradientBoostingRegressor,
                               RandomForestClassifier, RandomForestRegressor)
 from sklearn.linear_model import LinearRegression, LogisticRegression
-from sklearn.metrics import (accuracy_score, f1_score, mean_absolute_error, r2_score,
-                             root_mean_squared_error)
+from sklearn.metrics import (accuracy_score, balanced_accuracy_score, classification_report, f1_score,
+                             mean_absolute_error, mean_absolute_percentage_error, r2_score,
+                             roc_auc_score, root_mean_squared_error)
 from sklearn.model_selection import KFold, StratifiedKFold, cross_val_score, train_test_split
 from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
 from sklearn.pipeline import Pipeline
@@ -21,6 +22,8 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.svm import SVC, SVR
 from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
 
+from fases import codificacion as cod
+from fases import transformaciones as tr
 from fases.particion import COL_PARTICION
 
 MAX_CLASES = 10        # numérica con ≤ 10 valores únicos → se sugiere clasificación
@@ -94,19 +97,48 @@ def _a_texto(serie: pd.Series) -> pd.Series:
     return serie.astype(object).where(serie.isna(), serie.astype(str)).astype(object)
 
 
-def preprocesador(X: pd.DataFrame) -> ColumnTransformer:
-    """Numéricas escaladas; categóricas y booleanas en one-hot (máx. 20 categorías por columna).
-
-    Lleva un imputador de red de seguridad (mediana / moda, ajustado dentro de cada fold): si
-    llegan nulos a la Fase 3 (p. ej. no se imputó en la Fase 1) los modelos no fallan."""
+def preprocesador(X: pd.DataFrame, familia: str = cod.DISTANCIA,
+                  transf_X: dict[str, str] | None = None) -> ColumnTransformer:
+    """Preprocesado según la regla de codificación (ver fases/codificacion.py):
+    - numéricas: imputador de seguridad (mediana) + escalado
+    - categóricas con ≤ 15 categorías: one-hot
+    - categóricas con más: ordinal en árboles, target encoding (+ escalado) en el resto
+    - columnas tipo ID: fuera
+    - numéricas muy asimétricas (transf_X = {col: 'log1p' | 'yeo-johnson'}): se transforman antes
+      de escalar, solo en modelos de distancias/pesos (a un árbol no le cambia nada)
+    Los imputadores de seguridad (ajustados dentro de cada fold) evitan que un nulo que llegue
+    a la Fase 3 tumbe los modelos."""
     num = [c for c in X.columns if _es_num(X[c])]
-    cat = [c for c in X.columns if c not in num]
+    plan = cod.plan_categoricas(X, [c for c in X.columns if c not in num])
+    onehot = [c for c, t in plan.items() if t == "onehot"]
+    alta = [c for c, t in plan.items() if t == "alta"]
+    transf_X = {c: m for c, m in (transf_X or {}).items() if c in num} if familia != cod.ARBOL else {}
+    simples = [c for c in num if c not in transf_X]
+    transformadas = [
+        (f"num_{metodo}", Pipeline([("imp", SimpleImputer(strategy="median")),
+                                    ("transf", tr.transformador(metodo)), ("esc", StandardScaler())]),
+         [c for c, m in transf_X.items() if m == metodo])
+        for metodo in sorted(set(transf_X.values()))]
+    pasos_alta = [("imp", SimpleImputer(strategy="constant", fill_value="__nulo__")),
+                  ("cod", cod.codificador_alta(familia))]
+    if familia != cod.ARBOL:
+        pasos_alta.append(("esc", StandardScaler()))
     return ColumnTransformer([
-        ("num", Pipeline([("imp", SimpleImputer(strategy="median")), ("esc", StandardScaler())]), num),
-        ("cat", Pipeline([("imp", SimpleImputer(strategy="most_frequent")),
-                          ("ohe", OneHotEncoder(handle_unknown="infrequent_if_exist", max_categories=20,
-                                                sparse_output=False))]), cat),
-    ])
+        ("num", Pipeline([("imp", SimpleImputer(strategy="median")), ("esc", StandardScaler())]), simples),
+        *transformadas,
+        ("onehot", Pipeline([("imp", SimpleImputer(strategy="most_frequent")),
+                             ("ohe", OneHotEncoder(handle_unknown="ignore", sparse_output=False))]), onehot),
+        ("alta", Pipeline(pasos_alta), alta),
+    ])  # las columnas tipo ID no se nombran: el ColumnTransformer las descarta
+
+
+def numericas(X: pd.DataFrame) -> list[str]:
+    return [c for c in X.columns if _es_num(X[c])]
+
+
+def plan_codificacion(X: pd.DataFrame) -> dict[str, list[str]]:
+    num = [c for c in X.columns if _es_num(X[c])]
+    return cod.describir(cod.plan_categoricas(X, [c for c in X.columns if c not in num]))
 
 
 def separar(X: pd.DataFrame, y: pd.Series, tipo: str, particion: pd.Series | None = None):
@@ -127,12 +159,30 @@ def separar(X: pd.DataFrame, y: pd.Series, tipo: str, particion: pd.Series | Non
 
 
 # ---------- Modelos ----------
-def modelos_clasicos(tipo: str, n_filas: int) -> dict:
+FAMILIA_ARBOL = {"Árbol de decisión", "Random Forest", "Gradient Boosting",
+                 "Random Forest (balanceado)", "Gradient Boosting (balanceado)"}
+UMBRAL_DESBALANCE = 0.2  # si la clase minoritaria es < 20 %, se añaden variantes con class_weight
+MAX_FILAS_RF_COMPLETO = 50_000  # por encima, cada árbol usa la mitad de las filas (memoria y tiempo)
+
+
+def familia(nombre: str) -> str:
+    return cod.ARBOL if nombre in FAMILIA_ARBOL else cod.DISTANCIA
+
+
+def desbalanceado(y: pd.Series) -> bool:
+    return y.value_counts(normalize=True).min() < UMBRAL_DESBALANCE
+
+
+def modelos_clasicos(tipo: str, y: pd.Series) -> dict:
+    n_filas = len(y)
+    rf = {"random_state": SEMILLA, "n_jobs": -1, "min_samples_leaf": 2,
+          "max_samples": 0.5 if n_filas > MAX_FILAS_RF_COMPLETO else None}
     if tipo == "regresion":
         modelos = {
             "Regresión lineal": LinearRegression(),
-            "Árbol de decisión": DecisionTreeRegressor(random_state=SEMILLA),
-            "Random Forest": RandomForestRegressor(random_state=SEMILLA, n_jobs=-1),
+            # sin límite de profundidad el árbol memoriza el train (quedaba último siempre)
+            "Árbol de decisión": DecisionTreeRegressor(random_state=SEMILLA, min_samples_leaf=5),
+            "Random Forest": RandomForestRegressor(**rf),
             "Gradient Boosting": HistGradientBoostingRegressor(random_state=SEMILLA),
             "KNN": KNeighborsRegressor(),
             # SVR usa un margen epsilon absoluto: sin escalar el objetivo no aprende nada
@@ -142,13 +192,22 @@ def modelos_clasicos(tipo: str, n_filas: int) -> dict:
     else:
         modelos = {
             "Regresión logística": LogisticRegression(max_iter=1000),
-            "Árbol de decisión": DecisionTreeClassifier(random_state=SEMILLA),
-            "Random Forest": RandomForestClassifier(random_state=SEMILLA, n_jobs=-1),
+            "Árbol de decisión": DecisionTreeClassifier(random_state=SEMILLA, min_samples_leaf=5),
+            "Random Forest": RandomForestClassifier(**rf),
             "Gradient Boosting": HistGradientBoostingClassifier(random_state=SEMILLA),
             "KNN": KNeighborsClassifier(),
-            "SVM": SVC(),
+            "SVM": SVC(probability=False),
             REFERENCIA: DummyClassifier(strategy="most_frequent"),
         }
+        if desbalanceado(y):
+            # con clases desbalanceadas casi todos acaban prediciendo la mayoritaria; los pesos
+            # por clase lo corrigen. Se añaden como variantes y la CV decide.
+            modelos |= {
+                "Regresión logística (balanceado)": LogisticRegression(max_iter=1000, class_weight="balanced"),
+                "Random Forest (balanceado)": RandomForestClassifier(**rf, class_weight="balanced"),
+                "Gradient Boosting (balanceado)": HistGradientBoostingClassifier(
+                    random_state=SEMILLA, class_weight="balanced"),
+            }
     if n_filas > MAX_FILAS_SVM:
         modelos.pop("SVM")
     return modelos
@@ -166,26 +225,48 @@ def puntuar(tipo: str, y_real, y_pred) -> float:
     return float(f1_score(y_real, y_pred, average="macro"))
 
 
-def metricas_test(tipo: str, y_real, y_pred) -> dict:
+def metricas_test(tipo: str, y_real, y_pred, modelo=None, X=None) -> dict:
+    """Métricas en test. Clasificación: además de F1 macro y accuracy, balanced accuracy (la
+    accuracy engaña con desbalanceo), ROC-AUC si el modelo da probabilidades, y detalle por clase."""
     if tipo == "regresion":
-        return {"RMSE": float(root_mean_squared_error(y_real, y_pred)),
-                "MAE": float(mean_absolute_error(y_real, y_pred)),
-                "R2": float(r2_score(y_real, y_pred))}
-    return {"F1 macro": float(f1_score(y_real, y_pred, average="macro")),
-            "accuracy": float(accuracy_score(y_real, y_pred))}
+        m = {"RMSE": float(root_mean_squared_error(y_real, y_pred)),
+             "MAE": float(mean_absolute_error(y_real, y_pred)),
+             "R2": float(r2_score(y_real, y_pred))}
+        if (np.asarray(y_real) != 0).all():
+            m["MAPE"] = float(mean_absolute_percentage_error(y_real, y_pred))
+        return m
+    m = {"F1 macro": float(f1_score(y_real, y_pred, average="macro")),
+         "accuracy": float(accuracy_score(y_real, y_pred)),
+         "balanced accuracy": float(balanced_accuracy_score(y_real, y_pred))}
+    if modelo is not None and X is not None and hasattr(modelo, "predict_proba"):
+        try:
+            proba = modelo.predict_proba(X)
+            clases = getattr(modelo, "classes_", None)
+            if proba.shape[1] == 2:
+                m["ROC-AUC"] = float(roc_auc_score(np.asarray(y_real) == clases[1], proba[:, 1]))
+            elif pd.Series(y_real).nunique() == proba.shape[1]:
+                m["ROC-AUC"] = float(roc_auc_score(y_real, proba, multi_class="ovr", labels=clases))
+        except (ValueError, AttributeError, TypeError, IndexError):
+            pass  # sin probabilidades fiables: se omite
+    m["por_clase"] = classification_report(y_real, y_pred, output_dict=True, zero_division=0)
+    return m
 
 
 def mejor_es_menor(tipo: str) -> bool:
     return tipo == "regresion"
 
 
-def evaluar_clasicos(X_tr, y_tr, tipo: str, cv, progreso=None) -> tuple[pd.DataFrame, dict]:
+def evaluar_clasicos(X_tr, y_tr, tipo: str, cv, progreso=None,
+                     transf: dict | None = None) -> tuple[pd.DataFrame, dict]:
     """CV de cada modelo sobre el 80 % de entrenamiento. Devuelve la tabla y los pipelines."""
     _, scoring = metrica(tipo)
     filas, pipelines = [], {}
-    modelos = modelos_clasicos(tipo, len(X_tr))
+    modelos = modelos_clasicos(tipo, y_tr)
+    transf = transf or {}
     for i, (nombre, modelo) in enumerate(modelos.items()):
-        pipe = Pipeline([("prep", preprocesador(X_tr)), ("modelo", modelo)])
+        pipe = Pipeline([("prep", preprocesador(X_tr, familia(nombre), transf.get("X"))), ("modelo", modelo)])
+        if tipo == "regresion" and nombre != REFERENCIA:
+            pipe = tr.envolver_objetivo(pipe, transf.get("y"))  # métricas siguen en escala original
         error = None
         try:
             # error_score=nan: un fold que falla no tumba a los demás modelos
@@ -196,8 +277,8 @@ def evaluar_clasicos(X_tr, y_tr, tipo: str, cv, progreso=None) -> tuple[pd.DataF
                 error = f"{int(np.isnan(scores).sum())} de {len(scores)} folds fallaron"
         except Exception as e:  # noqa: BLE001 - se informa en la tabla en vez de romper la app
             scores, error = np.array([np.nan]), str(e)[:200]
-        familia = "referencia" if nombre == REFERENCIA else "clásico"
-        filas.append({"modelo": nombre, "familia": familia, "cv_media": float(np.nanmean(scores))
+        filas.append({"modelo": nombre, "familia": "referencia" if nombre == REFERENCIA else "clásico",
+                      "cv_media": float(np.nanmean(scores))
                       if not np.isnan(scores).all() else np.nan,
                       "cv_std": float(np.nanstd(scores)) if not np.isnan(scores).all() else np.nan,
                       "error": error})
@@ -228,3 +309,10 @@ def elegir_ganador(tabla: pd.DataFrame, tipo: str) -> dict:
         mejora = (mejor["cv_media"] - ref) / ref if ref else float(mejor["cv_media"] > 0)
     return {"ganador": mejor["modelo"], "supera_referencia": bool(mejora >= MARGEN_BASELINE),
             "mejora_vs_referencia": float(mejora)}
+
+
+def sugerir_transformaciones(df: pd.DataFrame, target: str, tipo: str) -> dict:
+    """Diagnóstico de asimetría con las filas de train (las mismas que verá el modelo)."""
+    X, y, particion = preparar_xy(df, target)
+    X_tr, _, y_tr, _, _ = separar(X, y, tipo, particion)
+    return tr.plan(X_tr, numericas(X_tr), y_tr if tipo == "regresion" else None)

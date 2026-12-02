@@ -136,7 +136,8 @@ def fase_preprocesamiento():
              f"{'temporal por ' + cfg['col_fecha'] if cfg['col_fecha'] else 'aleatorio'} · "
              f"train {len(df) - n_test} / test {n_test} filas")
     train = particion.mascara_train(df)
-    excluir = [cfg["target"], particion.COL_PARTICION]
+    # la marca de outliers del objetivo también es información del objetivo: nunca es feature
+    excluir = [cfg["target"], f"{cfg['target']}_outlier", particion.COL_PARTICION]
 
     # --- Outliers ---
     st.subheader("Outliers")
@@ -175,7 +176,8 @@ def fase_preprocesamiento():
         if st.button("Aplicar a outliers"):
             # Isolation Forest es multivariante: la marca no pertenece a la columna elegida
             columna = "iforest" if metodo == "isolation_forest" else col
-            nuevo = pre.tratar_outliers(df, columna, mascara, accion, limites, train)
+            nuevo = pre.tratar_outliers(df, columna, mascara, accion, limites, train,
+                                        es_objetivo=columna == cfg["target"])
             eliminadas = df.index.difference(nuevo.index)
             cambiar_datos(nuevo)
             ss.auditoria.registrar("preprocesamiento", "outliers", {
@@ -301,14 +303,15 @@ def ml_supervisado(df, target, tipo, sug):
                f"selección por {nombre_metrica} ({'menor' if ml.mejor_es_menor(tipo) else 'mayor'} es mejor)")
     ss.setdefault("w_incluir_red", True)
     incluir_red = st.checkbox("Incluir red neuronal (Keras)", key="w_incluir_red")
-    clave = clave_resultado(target=target, tipo=tipo, incluir_red=incluir_red)
+    transf = editor_transformaciones(df, target, tipo)
+    clave = clave_resultado(target=target, tipo=tipo, incluir_red=incluir_red, transf=str(transf))
 
     if st.button("Entrenar y comparar", type="primary"):
         from fases import entrenamiento  # carga Keras/PyTorch solo al entrenar
         ss.auditoria.registrar("ml", "tipo_problema", {"target": target, "sugerido": sug, "confirmado": tipo})
         try:
             with st.spinner("Validación cruzada..."):
-                r = entrenamiento.entrenar_supervisado(df, target, tipo, incluir_red, barra_progreso())
+                r = entrenamiento.entrenar_supervisado(df, target, tipo, incluir_red, barra_progreso(), transf)
         except Exception as e:  # noqa: BLE001 - se muestra y se audita en vez de romper la app
             fallo("entrenamiento", e)
             return
@@ -322,6 +325,8 @@ def ml_supervisado(df, target, tipo, sug):
             "particion": r["particion"], "supera_referencia": r["supera_referencia"],
             "mejora_vs_referencia": r["mejora_vs_referencia"],
             "metricas_test": r["metricas_test"], "modelo_guardado": r["rutas"],
+            "codificacion": r["codificacion"], "transformaciones": r["transformaciones"],
+            "red_neuronal": r["red"],
             "tabla_predicciones": r["tabla_predicciones"]}, df=df)
         ss.res_sup = r
 
@@ -335,8 +340,21 @@ def ml_supervisado(df, target, tipo, sug):
                    f"{'la media' if tipo == 'regresion' else 'la clase mayoritaria'}.")
     st.dataframe(r["tabla"].rename(columns={"cv_media": f"{r['metrica']} (CV)", "cv_std": "desv."}),
                  width="stretch")
+    metricas = {k: v for k, v in r["metricas_test"].items() if k != "por_clase"}
     st.write(f"**Test ({r['tamanos']['test']} filas, partición {r['particion']}):** " +
-             " · ".join(f"{k}: {v:.4f}" for k, v in r["metricas_test"].items()))
+             " · ".join(f"{k}: {v:.4f}" for k, v in metricas.items()))
+    with st.expander("Cómo se prepararon los datos"):
+        for nombre, cols in r["codificacion"].items():
+            st.write(f"**{nombre}:** {', '.join(cols)}")
+        if t := r["transformaciones"]:
+            st.write(f"**Transformadas:** " + ", ".join(f"{c} ({m})" for c, m in t.get("X", {}).items())
+                     + (f" · objetivo ({t['y']})" if t.get("y") else ""))
+        if h := r.get("red"):
+            st.write(f"**Red neuronal:** early stopping en la época {h['mejor_epoca']} de "
+                     f"{h['epocas_ejecutadas']} ejecutadas (lote {h['lote']}); reentrenada con todo train.")
+    if "por_clase" in r["metricas_test"]:
+        por_clase = pd.DataFrame(r["metricas_test"]["por_clase"]).T
+        st.dataframe(por_clase.round(3), width="stretch")
     p = r["predicciones"]
     if tipo == "regresion":
         fig = px.scatter(p, x="real", y="prediccion", title="Real vs predicción (test)")
@@ -349,6 +367,27 @@ def ml_supervisado(df, target, tipo, sug):
     st.plotly_chart(fig, width="stretch")
     st.caption(f"Modelo: {', '.join(f'`{v}`' for v in r['rutas'].values())} · "
                f"predicciones en la tabla `{r['tabla_predicciones']}`")
+
+
+def editor_transformaciones(df, target, tipo) -> dict:
+    """Transformaciones sugeridas para variables muy asimétricas (calculadas con train);
+    el usuario puede desactivarlas. Devuelve {'X': {col: método}, 'y': método o None}."""
+    plan = ml.sugerir_transformaciones(df, target, tipo)
+    filas = [{"variable": c, "rol": "feature", **d} for c, d in plan["X"].items() if d["sugerida"]]
+    if plan["y"] and plan["y"]["sugerida"]:
+        filas.insert(0, {"variable": target, "rol": "objetivo", **plan["y"]})
+    if not filas:
+        return {}
+    st.markdown("**Variables muy asimétricas o con mucha dispersión**")
+    st.caption("Se proponen log1p (si todos los valores son ≥ 0) o Yeo-Johnson (si hay negativos). "
+               "En features solo afecta a lineal, KNN, SVM y red; en el objetivo, el modelo aprende en esa "
+               "escala pero las métricas y predicciones vuelven a la original. Desmarca las que no quieras.")
+    tabla = pd.DataFrame(filas).assign(aplicar=True)
+    editada = st.data_editor(tabla, hide_index=True, width="stretch", key=f"editor_transf_{target}_{tipo}",
+                             disabled=["variable", "rol", "asimetria", "ratio_max_min", "sugerida"])
+    activas = editada[editada["aplicar"]]
+    return {"X": {f["variable"]: f["sugerida"] for _, f in activas.iterrows() if f["rol"] == "feature"},
+            "y": next((f["sugerida"] for _, f in activas.iterrows() if f["rol"] == "objetivo"), None)}
 
 
 def ml_forecasting(df, target):
