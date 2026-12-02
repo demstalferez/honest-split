@@ -7,7 +7,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
-from core import db
+from core import db, fuentes
 from core.auditoria import Auditoria
 from fases import eda, ml, particion
 from fases import preprocesamiento as pre
@@ -61,22 +61,57 @@ def requiere_datos() -> bool:
 
 
 # ---------- Fase 1 ----------
-def cargar(tabla: str) -> None:
-    """Nuevo experimento: se limpia todo el estado del anterior (resultados, codos, config)."""
-    for k in ("config", "codos", "res_sup", "res_fc", "confirmar_carga", "guardado"):
+def cargar(tabla: str, origen: dict | None = None) -> None:
+    """Nuevo experimento: se limpia todo el estado del anterior (resultados, codos, config).
+    `origen`: de dónde se importó la tabla (archivo o BD remota) para la trazabilidad; nunca credenciales."""
+    for k in ("config", "codos", "res_sup", "res_fc", "confirmar_carga", "carga_pendiente", "guardado"):
         ss.pop(k, None)
     df = db.leer_tabla(tabla)
     ss.tabla = tabla
-    ss.auditoria = Auditoria(nombre=tabla, origen={"base_datos": str(db.RUTA_DB), "tabla": tabla})
+    procedencia = {"base_datos": str(db.RUTA_DB), "tabla": tabla}
+    if origen:
+        procedencia["importado_de"] = origen
+    ss.auditoria = Auditoria(nombre=tabla, origen=procedencia)
     cambiar_datos(df)
-    ss.auditoria.registrar("preprocesamiento", "carga", {"tabla": tabla}, df=df)
+    ss.auditoria.registrar("preprocesamiento", "carga", {
+        "tabla": tabla, "fuente": (origen or {}).get("tipo_fuente", "base_local")}, df=df)
 
 
-def fase_preprocesamiento():
-    st.header("Fase 1 · Preprocesamiento")
+def pedir_carga(tabla: str, origen: dict | None = None) -> None:
+    """Carga la tabla, pidiendo antes confirmación si hay trabajo en curso que se descartaría."""
+    hay_trabajo = "auditoria" in ss and len(ss.auditoria.pasos) > 1
+    if hay_trabajo and not ss.get("confirmar_carga"):
+        ss.confirmar_carga = True  # primer clic: pedir confirmación
+        ss.carga_pendiente = (tabla, origen)
+    else:
+        cargar(tabla, origen)
 
+
+def confirmar_carga_pendiente() -> None:
+    if not ss.get("confirmar_carga"):
+        return
+    tabla, origen = ss.get("carga_pendiente") or (None, None)
+    st.warning(f"Cargar **{tabla}** empieza un experimento nuevo y se descarta el trabajo sin guardar de "
+               f"**{ss.tabla}** (su JSON de auditoría se conserva).")
+    c1, c2 = st.columns(2)
+    if c1.button("Sí, descartar y cargar", disabled=tabla is None):
+        cargar(tabla, origen)
+        st.rerun()
+    if c2.button("Cancelar"):
+        ss.confirmar_carga = False
+        ss.pop("carga_pendiente", None)
+        st.rerun()
+
+
+# --- Origen de los datos: base local, archivo subido o BD remota (lógica en core/fuentes.py) ---
+FUENTES = ["Base local", "Subir archivo", "Base de datos remota"]
+
+
+def carga_base_local() -> None:
+    """Comportamiento original: elegir una tabla de data/datos.db."""
     if not db.RUTA_DB.exists():
-        st.warning(f"No existe la base de datos en `{db.RUTA_DB}`.")
+        st.warning(f"No existe la base de datos en `{db.RUTA_DB}`. Sube un archivo o importa una tabla "
+                   "remota para crearla.")
         return
     tablas = [t for t in db.listar_tablas()
               if t != db.TABLA_LIMPIA and not t.startswith(db.PREFIJO_PREDICCIONES)]
@@ -84,22 +119,194 @@ def fase_preprocesamiento():
         st.warning(f"La base de datos `{db.RUTA_DB.name}` no tiene tablas que cargar.")
         return
     tabla = st.selectbox("Tabla de origen", opciones_validas("w_tabla", tablas), key="w_tabla")
-    hay_trabajo = "auditoria" in ss and len(ss.auditoria.pasos) > 1
     if st.button("Cargar datos", type="primary"):
-        if hay_trabajo and not ss.get("confirmar_carga"):
-            ss.confirmar_carga = True  # primer clic: pedir confirmación
-        else:
-            cargar(tabla)
-    if ss.get("confirmar_carga"):
-        st.warning(f"Cargar empieza un experimento nuevo y se descarta el trabajo sin guardar de "
-                   f"**{ss.tabla}** (su JSON de auditoría se conserva).")
+        pedir_carga(tabla)
+
+
+def elegir_nombre_tabla(sugerido: str, clave: str) -> tuple[str, bool]:
+    """Nombre (saneado) de la tabla local destino y si se reemplaza una existente."""
+    escrito = st.text_input("Nombre de la tabla en la base local", value=sugerido,
+                            key=f"nombre_{clave}_{sugerido}")
+    nombre = fuentes.sanear_nombre(escrito or sugerido)
+    if nombre != escrito:
+        st.caption(f"Se guardará como `{nombre}`.")
+    existentes = db.listar_tablas() if db.RUTA_DB.exists() else []
+    if nombre.lower() not in {t.lower() for t in existentes}:
+        return nombre, False
+    libre = fuentes.nombre_libre(nombre, existentes)
+    en_uso = "auditoria" in ss and ss.tabla.lower() == nombre.lower()
+    opciones = [f"Crear una tabla nueva: {libre}"] + ([] if en_uso else [f"Reemplazar {nombre}"])
+    eleccion = st.radio(f"La tabla `{nombre}` ya existe en la base local", opciones,
+                        key=f"colision_{clave}_{nombre}")
+    if en_uso:
+        st.caption("No se ofrece reemplazarla porque es la tabla del experimento en curso.")
+    return (nombre, True) if eleccion.startswith("Reemplazar") else (libre, False)
+
+
+def importar_y_cargar(df: pd.DataFrame, tabla: str, reemplazar: bool, crear_origen) -> None:
+    """Importa a la SQLite local y carga la tabla por el flujo normal (con confirmación si hay
+    trabajo en curso). `crear_origen(resultado)` da el origen para la auditoría."""
+    try:
+        resultado = fuentes.importar(df, tabla, reemplazar)
+    except fuentes.ErrorFuente as e:
+        st.error(str(e))
+        return
+    st.success(f"Importadas {resultado['filas']} filas y {len(resultado['columnas'])} columnas "
+               f"en la tabla local `{tabla}`.")
+    ss.w_tabla = tabla  # queda elegida en «Base local» (ese selectbox no se pinta en esta ejecución)
+    pedir_carga(tabla, crear_origen(resultado))
+
+
+def _cache_sesion(nombre: str, clave: tuple, calcular):
+    """Recuerda en la sesión el último resultado de `calcular()` para `clave` (no relee el archivo
+    en cada interacción)."""
+    guardado = ss.get(nombre)
+    if not guardado or guardado[0] != clave:
+        ss[nombre] = (clave, calcular())
+    return ss[nombre][1]
+
+
+SEPARADORES_UI = {"Automático": None, "Coma ( , )": ",", "Punto y coma ( ; )": ";",
+                  "Tabulador": "\t", "Barra ( | )": "|"}
+
+
+def carga_archivo() -> None:
+    subido = st.file_uploader(f"Archivo (máx. {fuentes.TAMANO_MAXIMO_MB} MB)", type=fuentes.EXTENSIONES,
+                              key="archivo_subido")  # sin «w_»: a un file_uploader no se le puede asignar valor
+    st.caption("CSV, TSV/TXT (separador y codificación automáticos), Excel (.xlsx, .xls), Parquet o JSON. "
+               "Se importa como tabla nueva en la base local y se carga desde ahí.")
+    if subido is None:
+        return
+    contenido = subido.getvalue()
+    try:
+        tipo = fuentes.tipo_archivo(subido.name)
+        hoja = separador = codificacion = None
+        if tipo in ("xlsx", "xls"):
+            hojas = _cache_sesion("_hojas_archivo", (subido.file_id,),
+                                  lambda: fuentes.hojas_excel(subido.name, contenido))
+            hoja = st.selectbox("Hoja", opciones_validas("w_hoja", hojas), key="w_hoja")
+        elif tipo == "csv":
+            c1, c2 = st.columns(2)
+            separador = SEPARADORES_UI[c1.selectbox("Separador", list(SEPARADORES_UI), key="w_separador")]
+            codificacion = c2.selectbox("Codificación", ["Automática", "utf-8", "cp1252", "latin-1"],
+                                        key="w_codificacion")
+            codificacion = None if codificacion == "Automática" else codificacion
+        df, info = _cache_sesion("_lectura_archivo", (subido.file_id, hoja, separador, codificacion),
+                                 lambda: fuentes.leer_archivo(subido.name, contenido, hoja, separador,
+                                                              codificacion))
+    except fuentes.ErrorFuente as e:
+        st.error(str(e))
+        return
+    detectado = [f"separador {info['separador']!r}" if "separador" in info else "",
+                 f"codificación {info['codificacion']}" if "codificacion" in info else "",
+                 f"hoja «{info['hoja']}»" if "hoja" in info else "",
+                 f"{len(df)} filas · {df.shape[1]} columnas"]
+    st.caption(" · ".join(d for d in detectado if d))
+    st.dataframe(df.head(fuentes.FILAS_VISTA_PREVIA), width="stretch")
+    tabla, reemplazar = elegir_nombre_tabla(fuentes.nombre_sugerido_archivo(subido.name, hoja), "archivo")
+    if st.button("Importar y cargar", type="primary", key="btn_importar_archivo"):
+        importar_y_cargar(df, tabla, reemplazar,
+                          lambda res: fuentes.origen_archivo(subido.name, contenido, info, res))
+
+
+def valores_secretos() -> dict:
+    """Valores por defecto opcionales de la sección [bd_remota] de .streamlit/secrets.toml
+    (motor, host, puerto, base_datos, usuario, contrasena, esquema, ssl). Sin archivo: {}."""
+    try:
+        return dict(st.secrets.get("bd_remota", {}))
+    except Exception:
+        return {}
+
+
+def carga_bd_remota() -> None:
+    """Conectar (solo lectura) a PostgreSQL o MySQL/MariaDB, elegir tabla o vista, previsualizar e importar.
+    La contraseña solo vive en el campo del formulario (sin key «w_»): no se guarda en ningún otro sitio."""
+    defecto = valores_secretos()
+    for campo in ("motor", "host", "base_datos", "usuario", "esquema", "ssl"):
+        if campo in defecto and f"w_bd_{campo}" not in ss:
+            ss[f"w_bd_{campo}"] = defecto[campo]
+    motor = st.selectbox("Motor", opciones_validas("w_bd_motor", list(fuentes.MOTORES)), key="w_bd_motor",
+                         format_func=lambda m: fuentes.MOTORES[m]["nombre"])
+    clave_puerto = f"w_bd_puerto_{motor}"
+    if clave_puerto not in ss:
+        puerto = defecto.get("puerto") if defecto.get("motor", motor) == motor else None
+        ss[clave_puerto] = int(puerto or fuentes.MOTORES[motor]["puerto"])
+    with st.form("form_bd_remota"):
+        c1, c2 = st.columns([3, 1])
+        host = c1.text_input("Host o IP", key="w_bd_host")
+        puerto = c2.number_input("Puerto", min_value=1, max_value=65535, step=1, key=clave_puerto)
         c1, c2 = st.columns(2)
-        if c1.button("Sí, descartar y cargar"):
-            cargar(tabla)
-            st.rerun()
-        if c2.button("Cancelar"):
-            ss.confirmar_carga = False
-            st.rerun()
+        base = c1.text_input("Base de datos", key="w_bd_base_datos")
+        esquema = c2.text_input("Esquema (opcional)", key="w_bd_esquema",
+                                placeholder="public" if motor == "postgresql" else "la propia base de datos")
+        c1, c2 = st.columns(2)
+        usuario = c1.text_input("Usuario", key="w_bd_usuario")
+        contrasena = c2.text_input("Contraseña", type="password", value=str(defecto.get("contrasena", "")))
+        ssl_ = st.checkbox("Exigir SSL", key="w_bd_ssl")
+        enviado = st.form_submit_button("Conectar y listar tablas")
+    st.caption(f"Solo lectura. Tiempo máximo de conexión: {fuentes.TIMEOUT_CONEXION_S} s. "
+               "Las credenciales no se guardan en disco ni en la auditoría.")
+    try:
+        cfg = fuentes.Conexion(motor, host, int(puerto), base, usuario, contrasena,
+                               esquema.strip() or None, ssl_)
+    except fuentes.ErrorFuente as e:
+        if enviado:
+            st.error(str(e))
+        return
+    firma = (*cfg.describir().items(), cfg.usuario)  # identifica la conexión sin la contraseña
+    if enviado:
+        with st.spinner("Conectando…"):
+            try:
+                ss.bd_tablas = (firma, fuentes.listar_tablas_remotas(cfg))
+            except fuentes.ErrorFuente as e:
+                ss.pop("bd_tablas", None)
+                st.error(str(e))
+                return
+    if ss.get("bd_tablas", (None,))[0] != firma:
+        return
+    tablas = ss.bd_tablas[1]
+    if not tablas:
+        st.warning("No hay tablas ni vistas visibles para este usuario en ese esquema.")
+        return
+    etiquetas = {f"{t['nombre']} ({t['tipo']})": t["nombre"] for t in tablas}
+    elegida = st.selectbox(f"Tabla o vista ({len(tablas)})", opciones_validas("w_bd_tabla", list(etiquetas)),
+                           key="w_bd_tabla")
+    tabla_remota = etiquetas[elegida]
+    if st.button("Vista previa"):
+        try:
+            ss.bd_previa = (firma, tabla_remota, fuentes.vista_previa(cfg, tabla_remota))
+        except fuentes.ErrorFuente as e:
+            st.error(str(e))
+    previa = ss.get("bd_previa")
+    if previa and previa[:2] == (firma, tabla_remota):
+        st.dataframe(previa[2], width="stretch")
+        st.caption(f"Primeras {len(previa[2])} filas de `{tabla_remota}`.")
+    ss.setdefault("w_bd_limite", 100_000)  # valor inicial por session_state (las «w_» se reasignan)
+    limite = st.number_input("Máximo de filas a importar (0 = todas)", min_value=0, step=10_000,
+                             key="w_bd_limite")
+    st.caption("Con límite se importan las primeras filas que devuelva el servidor (sin orden garantizado).")
+    tabla, reemplazar = elegir_nombre_tabla(fuentes.nombre_sugerido_remoto(motor, tabla_remota), "bd")
+    if st.button("Importar y cargar", type="primary", key="btn_importar_bd"):
+        with st.spinner(f"Leyendo `{tabla_remota}`…"):
+            try:
+                df = fuentes.leer_tabla_remota(cfg, tabla_remota, int(limite) or None)
+            except fuentes.ErrorFuente as e:
+                st.error(str(e))
+                return
+        if df.empty:
+            st.warning(f"`{tabla_remota}` no tiene filas: no se importa.")
+            return
+        importar_y_cargar(df, tabla, reemplazar,
+                          lambda res: fuentes.origen_remoto(cfg, tabla_remota, int(limite) or None, res))
+
+
+def fase_preprocesamiento():
+    st.header("Fase 1 · Preprocesamiento")
+
+    fuente = st.radio("Origen de los datos", FUENTES, horizontal=True, key="w_fuente")
+    {"Base local": carga_base_local, "Subir archivo": carga_archivo,
+     "Base de datos remota": carga_bd_remota}[fuente]()
+    confirmar_carga_pendiente()
     if not requiere_datos():
         return
 
