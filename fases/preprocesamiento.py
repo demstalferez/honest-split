@@ -9,13 +9,29 @@ from sklearn.preprocessing import StandardScaler
 
 UMBRAL_NULOS = 0.06  # por columna
 ACCIONES_OUTLIERS = ("recortar", "eliminar", "marcar", "ignorar")
+MAX_VALORES_DISCRETA = 10   # numérica entera con ≤ 10 valores (0/1, escalas 1-5...) → se trata como categórica
+MAX_CATEGORIAS_FEATURE = 50  # categóricas con más niveles (IDs, texto libre) no se usan para medir distancias
+
+
+def es_discreta(serie: pd.Series) -> bool:
+    """Numérica con pocos valores enteros: 0/1 de SQLite, escalas 1-5, códigos... No es continua:
+    ni la media (2.98) ni IQR (marca la clase minoritaria entera como outlier) tienen sentido."""
+    if not _es_numerica(serie):
+        return False
+    x = serie.dropna()
+    return 0 < x.nunique() <= MAX_VALORES_DISCRETA and bool(np.all(np.mod(x, 1) == 0))
+
+
+def apta_para_outliers(serie: pd.Series) -> bool:
+    """Solo numéricas continuas y no constantes."""
+    return _es_numerica(serie) and not es_discreta(serie) and serie.dropna().nunique() > 1
 
 
 # ---------- Distribución ----------
 def comprobar_distribucion(serie: pd.Series, alfa: float = 0.05) -> dict:
     """Decide si la columna es aproximadamente normal y qué método de outliers conviene."""
     x = serie.dropna()
-    if len(x) < 8:
+    if len(x) < 8 or x.nunique() <= 1:  # pocos datos o constante: Shapiro no informa nada
         return {"normal": False, "p_valor": None, "asimetria": None, "metodo_sugerido": "iqr"}
     muestra = x.sample(min(len(x), 5000), random_state=0)  # Shapiro no escala bien
     p = float(stats.shapiro(muestra).pvalue)
@@ -105,8 +121,13 @@ def plan_nulos(df: pd.DataFrame, excluir: list[str] = (), train: pd.Series | Non
         pct = df[col].isna().mean()
         if pct == 0:
             continue
-        numerica = _es_numerica(df[col])
-        if pct < UMBRAL_NULOS:
+        # discretas (0/1, 1-5) se imputan como categóricas para no inventar valores como 0.5 o 2.98
+        numerica = _es_numerica(df[col]) and not es_discreta(df.loc[train, col])
+        if df.loc[train, col].isna().all():
+            estrategia = "descartar"  # sin ningún valor en train no hay nada de lo que aprender
+        elif pd.api.types.is_datetime64_any_dtype(df[col]):
+            estrategia = "no_imputar"  # una fecha inventada no aporta; la Fase 3 la trata como nula
+        elif pct < UMBRAL_NULOS:
             estrategia = _estadistico_simple(df.loc[train, col]) if numerica else "moda"
         else:
             estrategia = "knn_regresion" if numerica else "knn_clasificacion"
@@ -124,8 +145,10 @@ def _matriz_features(df: pd.DataFrame, col: str, train: pd.Series, excluir: list
     numéricas escaladas, categóricas one-hot. Medianas y escalado se ajustan solo con train.
     Los nulos de las features se rellenan provisionalmente (solo para medir distancias)."""
     otras = df.drop(columns=[col, *[c for c in excluir if c in df]])
+    otras = otras.loc[:, otras[train].notna().any()]  # columnas sin datos en train no miden nada
     num = [c for c in otras.columns if _es_numerica(otras[c])]
-    cat = [c for c in otras.columns if c not in num and not pd.api.types.is_datetime64_any_dtype(otras[c])]
+    cat = [c for c in otras.columns if c not in num and not pd.api.types.is_datetime64_any_dtype(otras[c])
+           and otras[c].nunique() <= MAX_CATEGORIAS_FEATURE]  # IDs/texto libre: miles de columnas inútiles
     partes = []
     if num:
         x = otras[num].fillna(otras.loc[train, num].median())
@@ -175,7 +198,7 @@ def elegir_k_codo(X: pd.DataFrame, y: pd.Series, numerica: bool) -> dict:
 def imputar_knn(df: pd.DataFrame, col: str, train: pd.Series, excluir: list[str]) -> tuple[pd.Series, dict]:
     """El KNN se entrena con las filas de train que tienen el valor (copia limpia de train)
     y rellena los nulos de TODAS las filas, también las de test, sin haberlas visto."""
-    numerica = _es_numerica(df[col])
+    numerica = _es_numerica(df[col]) and not es_discreta(df.loc[train, col])
     X = _matriz_features(df, col, train, excluir)
     nulos = df[col].isna()
     conocidos_train = train & ~nulos
@@ -183,11 +206,18 @@ def imputar_knn(df: pd.DataFrame, col: str, train: pd.Series, excluir: list[str]
         # sin features o pocos datos: no hay vecindad posible
         relleno = df.loc[train, col].median() if numerica else df.loc[train, col].mode().iloc[0]
         return df[col].fillna(relleno), {"fallback": "mediana" if numerica else "moda"}
-    y = df.loc[conocidos_train, col] if numerica else df.loc[conocidos_train, col].astype(str)
+    if numerica:
+        y, decodificar = df.loc[conocidos_train, col], None
+    else:
+        # se codifica cada categoría con un entero y se decodifica al final: así se conserva
+        # el tipo original (bool, int, str) en vez de mezclar True con 'True'
+        codigos, decodificar = pd.factorize(df.loc[conocidos_train, col])
+        y = pd.Series(codigos, index=df.index[conocidos_train])
     codo = elegir_k_codo(X[conocidos_train], y, numerica)
     modelo = _modelo_knn(numerica, codo["k"]).fit(X[conocidos_train], y)
+    pred = modelo.predict(X[nulos])
     serie = df[col].copy()
-    serie.loc[nulos] = modelo.predict(X[nulos])
+    serie.loc[nulos] = pred if decodificar is None else decodificar[pred]
     return serie, codo
 
 
@@ -203,7 +233,12 @@ def imputar_nulos(df: pd.DataFrame, plan: pd.DataFrame, train: pd.Series | None 
     for _, fila in plan.iterrows():
         col, est = fila["columna"], fila["estrategia"]
         base = df.loc[train, col]
-        if est in ("media", "mediana", "moda"):
+        if est == "descartar":
+            df = df.drop(columns=col)
+            detalle[col] = {"estrategia": est, "motivo": "sin valores en train"}
+        elif est == "no_imputar":
+            detalle[col] = {"estrategia": est}
+        elif est in ("media", "mediana", "moda"):
             valor = {"media": base.mean, "mediana": base.median, "moda": lambda: base.mode().iloc[0]}[est]()
             df[col] = df[col].fillna(valor)
             detalle[col] = {"estrategia": est, "valor": valor}

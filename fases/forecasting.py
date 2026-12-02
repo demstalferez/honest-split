@@ -35,15 +35,99 @@ FRECUENCIAS = {"h": (24, 48), "H": (24, 48), "B": (5, 20), "D": _DIARIA, "W": (5
 
 
 # ---------- Serie ----------
-def preparar_serie(df: pd.DataFrame, col_fecha: str, target: str) -> tuple[pd.Series, str]:
-    """Serie ordenada con frecuencia regular. Fechas repetidas → media; huecos → interpolación."""
-    s = df[[col_fecha, target]].dropna().groupby(col_fecha)[target].mean().sort_index()
-    freq = pd.infer_freq(s.index) if len(s) >= 3 else None
-    if freq is None:  # irregular: se toma el salto más habitual
-        freq = pd.tseries.frequencies.to_offset(s.index.to_series().diff().mode().iloc[0]).freqstr
-    s = s.asfreq(freq).interpolate()
+AGREGACIONES = ("suma", "media")
+MIN_PUNTOS = 12             # por debajo no hay forma honesta de validar
+MAX_PUNTOS = 10_000         # más puntos bloquean auto_arima / NeuralProphet: se usan los últimos
+MIN_COBERTURA = 0.9         # % de fechas reales que deben caer en la rejilla de una frecuencia
+MIN_RELLENO = 0.5           # % de la rejilla que deben ocupar fechas reales (si no, se inventa demasiado)
+AVISO_INTERPOLADO = 0.2     # avisar si más del 20 % de los puntos son interpolados
+# frecuencias candidatas, de más fina a más gruesa
+_CANDIDATAS = ["h", "B", "D", *[f"W-{d}" for d in ("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT")],
+               "MS", "ME", "QS", "QE", "YS", "YE"]
+_REMUESTREO = ["h", "D", "W-SUN", "MS", "QS", "YS"]
+
+
+def fechas_repetidas(df: pd.DataFrame, col_fecha: str, target: str) -> int:
+    """Nº de fechas con más de una fila (p. ej. varias tiendas por día)."""
+    fechas = df.loc[df[target].notna(), col_fecha].dropna()
+    return int(fechas.duplicated().sum())
+
+
+def detectar_frecuencia(fechas: pd.DatetimeIndex) -> str | None:
+    """Frecuencia regular de unas fechas aunque falten algunas.
+
+    pd.infer_freq falla con un solo hueco, y el "salto más habitual" da cosas como 31D en
+    datos mensuales. Se prueba cada frecuencia estándar: debe contener casi todas las fechas
+    reales y no ser mucho más fina que los datos; gana la que mejor encaja."""
+    if len(fechas) >= 3 and (f := pd.infer_freq(fechas)):
+        return f
+    mejor, mejor_relleno = None, 0.0
+    for f in _CANDIDATAS:
+        rejilla = pd.date_range(fechas.min(), fechas.max(), freq=f)
+        if len(rejilla) == 0 or len(rejilla) > 50 * len(fechas):
+            continue
+        cobertura = fechas.isin(rejilla).mean()
+        relleno = len(fechas) / len(rejilla)
+        if cobertura >= MIN_COBERTURA and relleno >= MIN_RELLENO and relleno > mejor_relleno:
+            mejor, mejor_relleno = f, relleno
+    return mejor
+
+
+def preparar_serie(df: pd.DataFrame, col_fecha: str, target: str, agregacion: str = "suma",
+                   filtro: tuple[str, object] | None = None) -> tuple[pd.Series, str, dict]:
+    """Serie regular lista para modelar, y un informe de lo que se hizo para la app y el JSON.
+
+    1. filtro opcional (columna, valor) para quedarse con una sola serie (p. ej. tienda = A)
+    2. fechas repetidas → suma o media, según elija el usuario
+    3. frecuencia: la que mejor encaja con las fechas; si ninguna encaja (eventos con hora,
+       datos irregulares) se remuestrea a la más fina que deje al menos la mitad de los huecos llenos
+    4. huecos → interpolación lineal, informando de cuántos puntos se inventaron
+    """
+    datos = df if filtro is None else df[df[filtro[0]] == filtro[1]]
+    datos = datos[[col_fecha, target]].dropna()
+    if datos.empty:
+        raise ValueError("No hay filas con fecha y objetivo.")
+    fechas = pd.DatetimeIndex(datos[col_fecha])
+    if fechas.tz is not None:
+        datos = datos.assign(**{col_fecha: fechas.tz_convert(None)})  # UTC sin zona: rejilla estable
+    agrupada = datos.groupby(col_fecha)[target]
+    s = (agrupada.sum() if agregacion == "suma" else agrupada.mean()).sort_index()
+    info = {"filtro": list(filtro) if filtro else None, "agregacion": agregacion,
+            "fechas_repetidas": int(len(datos) - len(s)), "remuestreo": None}
+
+    freq = detectar_frecuencia(s.index)
+    if freq is None:
+        for f in _REMUESTREO:
+            r = s.resample(f)
+            r = r.sum(min_count=1) if agregacion == "suma" else r.mean()
+            if r.notna().mean() >= MIN_RELLENO:
+                # con suma, un intervalo sin eventos es 0 (no hubo ventas), no un dato perdido
+                s, freq, info["remuestreo"] = (r.fillna(0) if agregacion == "suma" else r.dropna()), f, f
+                break
+        else:
+            raise ValueError("No se encuentra una frecuencia regular para estas fechas.")
+
+    n_reales = len(s)
+    s = s.asfreq(freq)
+    huecos = s.isna()
+    max_hueco = int(huecos.groupby((~huecos).cumsum()).sum().max()) if huecos.any() else 0
+    s = s.interpolate()
+    if len(s) > MAX_PUNTOS:
+        s = s.iloc[-MAX_PUNTOS:]
+        info["recortada_a_ultimos"] = MAX_PUNTOS
     s.index.name, s.name = "ds", "y"
-    return s, freq
+    info.update(frecuencia=freq, puntos=len(s), puntos_reales=n_reales,
+                pct_interpolado=float(huecos.mean()), max_hueco=max_hueco)
+    return s, freq, info
+
+
+def validar_serie(s: pd.Series) -> None:
+    """Errores claros en vez de un traceback de statsmodels."""
+    if len(s) < MIN_PUNTOS:
+        raise ValueError(f"La serie tiene {len(s)} puntos; hacen falta al menos {MIN_PUNTOS} "
+                         f"para entrenar y validar.")
+    if s.nunique() <= 1:
+        raise ValueError(f"La serie es constante (siempre {s.iloc[0]}): no hay nada que modelar.")
 
 
 def info_frecuencia(freq: str) -> tuple[int, int]:
@@ -76,7 +160,8 @@ def _metricas(real, pred) -> dict:
 # ---------- ARIMA / SARIMA ----------
 def ajustar_arima(train: pd.Series, estac: dict) -> pm.arima.ARIMA:
     m = estac["periodo"] if estac["estacional"] else 1
-    d = pm.arima.ndiffs(train, test="adf")
+    # en series cortas el test ADF tiende a pedir d=2, que extrapola parábolas
+    d = min(pm.arima.ndiffs(train, test="adf"), 1 if len(train) < 50 else 2)
     D = pm.arima.nsdiffs(train, m=m) if m > 1 else 0
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
@@ -119,6 +204,7 @@ def predecir_neuralprophet(modelo, historia: pd.Series, periodos: int) -> np.nda
 # ---------- Flujo completo ----------
 def evaluar(s: pd.Series, freq: str, progreso=None) -> dict:
     """Compara ARIMA/SARIMA y NeuralProphet en el último 20 % de la serie."""
+    validar_serie(s)
     n_test = max(1, int(len(s) * TEST_SIZE))
     train, test = s.iloc[:-n_test], s.iloc[-n_test:]
     periodo, _ = info_frecuencia(freq)
@@ -126,19 +212,30 @@ def evaluar(s: pd.Series, freq: str, progreso=None) -> dict:
     nombre_arima = "SARIMA" if estac["estacional"] else "ARIMA"
     resultados, preds = [], {}
 
-    if progreso:
-        progreso(0.1, nombre_arima)
-    arima = ajustar_arima(train, estac)
-    preds[nombre_arima] = np.asarray(arima.predict(n_test))
-    resultados.append({"modelo": nombre_arima, **_metricas(test, preds[nombre_arima]),
-                       "parametros": describir_arima(arima)})
+    def probar(nombre, ajustar):
+        """Un modelo que falla queda en la tabla con su error; el otro sigue."""
+        try:
+            pred, params = ajustar()
+            preds[nombre] = np.asarray(pred, dtype=float)
+            resultados.append({"modelo": nombre, **_metricas(test, preds[nombre]), "parametros": params})
+        except Exception as e:  # noqa: BLE001
+            resultados.append({"modelo": nombre, "RMSE": np.nan, "MAE": np.nan, "parametros": {},
+                               "error": str(e)[:200]})
+
+    def con_arima():
+        modelo = ajustar_arima(train, estac)
+        return modelo.predict(n_test), describir_arima(modelo)
+
+    def con_neuralprophet():
+        npm = ajustar_neuralprophet(train, freq)
+        return predecir_neuralprophet(npm, train, n_test), {}
 
     if progreso:
+        progreso(0.1, nombre_arima)
+    probar(nombre_arima, con_arima)
+    if progreso:
         progreso(0.5, "NeuralProphet")
-    npm = ajustar_neuralprophet(train, freq)
-    preds["NeuralProphet"] = predecir_neuralprophet(npm, train, n_test)
-    resultados.append({"modelo": "NeuralProphet", **_metricas(test, preds["NeuralProphet"]),
-                       "parametros": {}})
+    probar("NeuralProphet", con_neuralprophet)
 
     # Referencias: si un modelo no mejora esto, no aporta nada. Nunca pueden ganar.
     for nombre, pred in predicciones_referencia(train, n_test, estac).items():
@@ -147,7 +244,10 @@ def evaluar(s: pd.Series, freq: str, progreso=None) -> dict:
 
     tabla = pd.DataFrame(resultados).sort_values("RMSE").reset_index(drop=True)
     tabla.insert(1, "familia", np.where(tabla["modelo"].str.startswith("Naive"), "referencia", "modelo"))
-    modelos = tabla[tabla["familia"] == "modelo"]
+    modelos = tabla[(tabla["familia"] == "modelo") & tabla["RMSE"].notna()]
+    if modelos.empty:
+        raise ValueError("Ni ARIMA ni NeuralProphet pudieron ajustarse: "
+                         + "; ".join(f"{m}: {e}" for m, e in zip(tabla["modelo"], tabla.get("error", [])) if e))
     ganador = modelos.iloc[0]
     mejor_ref = float(tabla.loc[tabla["familia"] == "referencia", "RMSE"].min())
     mejora = (mejor_ref - ganador["RMSE"]) / mejor_ref if mejor_ref else 0.0

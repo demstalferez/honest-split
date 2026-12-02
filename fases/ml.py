@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
 from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.impute import SimpleImputer
 from sklearn.ensemble import (HistGradientBoostingClassifier, HistGradientBoostingRegressor,
                               RandomForestClassifier, RandomForestRegressor)
 from sklearn.linear_model import LinearRegression, LogisticRegression
@@ -50,7 +51,8 @@ def sugerir_problema(df: pd.DataFrame, target: str) -> dict:
     else:
         tipo, motivo = "regresion", f"'{target}' es numérica continua"
 
-    opciones = ["clasificacion", "regresion"]
+    # regresión solo tiene sentido con un objetivo numérico (o bool 0/1)
+    opciones = ["clasificacion", "regresion"] if pd.api.types.is_numeric_dtype(s) else ["clasificacion"]
     if hay_fecha and pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
         opciones.append("forecasting")
     return {"sugerencia": tipo, "motivo": motivo, "opciones": opciones}
@@ -73,18 +75,37 @@ def preparar_xy(df: pd.DataFrame, target: str) -> tuple[pd.DataFrame, pd.Series,
     for c in columnas_fecha(X):
         X[f"{c}_anio"], X[f"{c}_mes"], X[f"{c}_dia_semana"] = X[c].dt.year, X[c].dt.month, X[c].dt.dayofweek
         X = X.drop(columns=c)
-    return X, datos[target], particion
+    num = [c for c in X.columns if _es_num(X[c])]
+    X[num] = X[num].replace([np.inf, -np.inf], np.nan)  # ±inf rompe todos los modelos: pasa a nulo
+    for c in X.columns.difference(num):
+        X[c] = _a_texto(X[c])  # columnas sucias con 1 y "z" mezclados tumban el OneHotEncoder
+    y = datos[target]
+    if y.dtype == object:
+        y = _a_texto(y)
+    return X, y, particion
+
+
+def _es_num(serie: pd.Series) -> bool:
+    return pd.api.types.is_numeric_dtype(serie) and not pd.api.types.is_bool_dtype(serie)
+
+
+def _a_texto(serie: pd.Series) -> pd.Series:
+    """Categórica a texto uniforme, conservando los nulos como nulos (no como 'nan')."""
+    return serie.astype(object).where(serie.isna(), serie.astype(str)).astype(object)
 
 
 def preprocesador(X: pd.DataFrame) -> ColumnTransformer:
-    """Numéricas escaladas; categóricas y booleanas en one-hot (máx. 20 categorías por columna)."""
-    num = [c for c in X.columns
-           if pd.api.types.is_numeric_dtype(X[c]) and not pd.api.types.is_bool_dtype(X[c])]
+    """Numéricas escaladas; categóricas y booleanas en one-hot (máx. 20 categorías por columna).
+
+    Lleva un imputador de red de seguridad (mediana / moda, ajustado dentro de cada fold): si
+    llegan nulos a la Fase 3 (p. ej. no se imputó en la Fase 1) los modelos no fallan."""
+    num = [c for c in X.columns if _es_num(X[c])]
     cat = [c for c in X.columns if c not in num]
     return ColumnTransformer([
-        ("num", StandardScaler(), num),
-        ("cat", OneHotEncoder(handle_unknown="infrequent_if_exist", max_categories=20,
-                              sparse_output=False), cat),
+        ("num", Pipeline([("imp", SimpleImputer(strategy="median")), ("esc", StandardScaler())]), num),
+        ("cat", Pipeline([("imp", SimpleImputer(strategy="most_frequent")),
+                          ("ohe", OneHotEncoder(handle_unknown="infrequent_if_exist", max_categories=20,
+                                                sparse_output=False))]), cat),
     ])
 
 
@@ -165,11 +186,21 @@ def evaluar_clasicos(X_tr, y_tr, tipo: str, cv, progreso=None) -> tuple[pd.DataF
     modelos = modelos_clasicos(tipo, len(X_tr))
     for i, (nombre, modelo) in enumerate(modelos.items()):
         pipe = Pipeline([("prep", preprocesador(X_tr)), ("modelo", modelo)])
-        scores = cross_val_score(pipe, X_tr, y_tr, cv=cv, scoring=scoring, n_jobs=-1)
-        scores = -scores if scoring.startswith("neg_") else scores
+        error = None
+        try:
+            # error_score=nan: un fold que falla no tumba a los demás modelos
+            scores = cross_val_score(pipe, X_tr, y_tr, cv=cv, scoring=scoring, n_jobs=-1,
+                                     error_score=np.nan)
+            scores = -scores if scoring.startswith("neg_") else scores
+            if np.isnan(scores).any():
+                error = f"{int(np.isnan(scores).sum())} de {len(scores)} folds fallaron"
+        except Exception as e:  # noqa: BLE001 - se informa en la tabla en vez de romper la app
+            scores, error = np.array([np.nan]), str(e)[:200]
         familia = "referencia" if nombre == REFERENCIA else "clásico"
-        filas.append({"modelo": nombre, "familia": familia,
-                      "cv_media": float(scores.mean()), "cv_std": float(scores.std())})
+        filas.append({"modelo": nombre, "familia": familia, "cv_media": float(np.nanmean(scores))
+                      if not np.isnan(scores).all() else np.nan,
+                      "cv_std": float(np.nanstd(scores)) if not np.isnan(scores).all() else np.nan,
+                      "error": error})
         pipelines[nombre] = pipe
         if progreso:
             progreso((i + 1) / len(modelos), nombre)
@@ -182,7 +213,10 @@ def ordenar_resultados(resultados: pd.DataFrame, tipo: str) -> pd.DataFrame:
 
 def elegir_ganador(tabla: pd.DataFrame, tipo: str) -> dict:
     """El mejor modelo que no sea la referencia, y si la supera con margen suficiente."""
-    candidatos = tabla[tabla["familia"] != "referencia"]
+    candidatos = tabla[(tabla["familia"] != "referencia") & tabla["cv_media"].notna()]
+    if candidatos.empty:
+        errores = "; ".join(f"{m}: {e}" for m, e in zip(tabla["modelo"], tabla.get("error", [])) if e)
+        raise ValueError(f"Ningún modelo pudo entrenarse. {errores}")
     mejor = candidatos.iloc[0]
     ref = tabla.loc[tabla["familia"] == "referencia", "cv_media"]
     if ref.empty:

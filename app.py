@@ -40,6 +40,9 @@ def fase_preprocesamiento():
         return
     tablas = [t for t in db.listar_tablas()
               if t != db.TABLA_LIMPIA and not t.startswith("predicciones_")]
+    if not tablas:
+        st.warning(f"La base de datos `{db.RUTA_DB.name}` no tiene tablas que cargar.")
+        return
     tabla = st.selectbox("Tabla de origen", tablas)
     if st.button("Cargar datos", type="primary"):
         ss.df = db.leer_tabla(tabla)
@@ -86,9 +89,13 @@ def fase_preprocesamiento():
     # --- Outliers ---
     st.subheader("Outliers")
     st.caption("Límites calculados solo con train. «eliminar» solo quita filas de train: el test no se toca.")
-    numericas = [c for c in eda.tipos_variables(df)["numericas"] if c not in excluir[1:]]
+    todas_num = [c for c in eda.tipos_variables(df)["numericas"] if c not in excluir[1:]]
+    numericas = [c for c in todas_num if pre.apta_para_outliers(df.loc[train, c])]
+    if descartadas := [c for c in todas_num if c not in numericas]:
+        st.caption(f"Sin análisis de outliers por ser discretas (0/1, escalas, códigos) o constantes: "
+                   f"{', '.join(descartadas)}")
     if not numericas:
-        st.write("No hay columnas numéricas.")
+        st.write("No hay columnas numéricas continuas.")
     else:
         col = st.selectbox("Columna", numericas)
         dist = pre.comprobar_distribucion(df.loc[train, col])
@@ -104,6 +111,9 @@ def fase_preprocesamiento():
         else:
             limites = pre.limites_outliers(df[col], metodo, train)
             mascara = pre.detectar_outliers(df[col], metodo, train)
+        if limites and limites[0] == limites[1]:
+            st.warning("La columna es casi constante (rango intercuartílico 0): cualquier valor distinto "
+                       "sale como outlier. Revisa antes de aplicar.")
         st.write(f"Outliers detectados: **{int(mascara.sum())}** "
                  f"({int((mascara & train).sum())} en train)" +
                  (f" · límites: {limites[0]:.3f} – {limites[1]:.3f}" if limites else ""))
@@ -129,6 +139,8 @@ def fase_preprocesamiento():
         st.success("No hay nulos.")
     else:
         st.dataframe(plan, width="stretch")
+        if (plan["estrategia"] == "descartar").any():
+            st.caption("«descartar»: la columna no tiene ningún valor en train y se eliminará.")
         if st.button("Imputar nulos"):
             with st.spinner("Buscando k por la regla del codo..."):
                 ss.df, ss.codos = pre.imputar_nulos(ss.df, plan, particion.mascara_train(ss.df), excluir)
@@ -193,6 +205,12 @@ def fase_ml():
         ml_supervisado(df, target, tipo, sug)
 
 
+def fallo(accion: str, e: Exception) -> None:
+    """Muestra el error al usuario y lo deja en la auditoría (antes rompía la app sin rastro)."""
+    st.error(f"No se pudo completar: {e}")
+    ss.auditoria.registrar("ml", "error", {"accion": accion, "tipo": type(e).__name__, "mensaje": str(e)})
+
+
 def barra_progreso():
     barra = st.progress(0.0)
     return lambda f, nombre: barra.progress(min(f, 1.0), text=f"Entrenando: {nombre}")
@@ -207,8 +225,12 @@ def ml_supervisado(df, target, tipo, sug):
     if st.button("Entrenar y comparar", type="primary"):
         from fases import entrenamiento  # carga Keras/PyTorch solo al entrenar
         ss.auditoria.registrar("ml", "tipo_problema", {"target": target, "sugerido": sug, "confirmado": tipo})
-        with st.spinner("Validación cruzada..."):
-            r = entrenamiento.entrenar_supervisado(df, target, tipo, incluir_red, barra_progreso())
+        try:
+            with st.spinner("Validación cruzada..."):
+                r = entrenamiento.entrenar_supervisado(df, target, tipo, incluir_red, barra_progreso())
+        except Exception as e:  # noqa: BLE001 - se muestra y se audita en vez de romper la app
+            fallo("entrenamiento", e)
+            return
         carpeta, r["tabla_predicciones"] = ss.auditoria.nuevo_entrenamiento(target)
         r["rutas"] = entrenamiento.guardar_modelo(r["modelo"], carpeta)
         db.guardar_tabla(r["predicciones"], r["tabla_predicciones"])
@@ -254,18 +276,46 @@ def ml_forecasting(df, target):
     if not ss.config["col_fecha"]:
         st.warning("El corte de la Fase 1 fue aleatorio: la reparación de nulos pudo usar información "
                    "del tramo final de la serie. Para forecasting, fija un corte temporal en la Fase 1.")
-    serie, freq = fc.preparar_serie(df, col_fecha, target)
+    agregacion, filtro = "suma", None
+    if repetidas := fc.fechas_repetidas(df, col_fecha, target):
+        st.warning(f"Hay {repetidas} filas con una fecha ya repetida (p. ej. varias tiendas o productos por "
+                   f"fecha). Elige cómo convertirlas en una sola serie.")
+        modo = st.radio("Fechas repetidas", ["sumar (ventas, unidades)", "promediar (precios, temperaturas)",
+                                             "filtrar una sola serie"], horizontal=True)
+        if modo.startswith("filtrar"):
+            cats = [c for c in df.columns if c not in (target, col_fecha, particion.COL_PARTICION)
+                    and not pd.api.types.is_numeric_dtype(df[c]) and df[c].nunique() <= 200]
+            if not cats:
+                st.info("No hay columnas categóricas por las que filtrar; se suman.")
+            else:
+                col_f = st.selectbox("Columna", cats)
+                filtro = (col_f, st.selectbox("Valor", sorted(df[col_f].dropna().unique(), key=str)))
+        agregacion = "media" if modo.startswith("promediar") else "suma"
+    try:
+        serie, freq, info_serie = fc.preparar_serie(df, col_fecha, target, agregacion, filtro)
+    except ValueError as e:
+        st.error(f"No se puede construir la serie: {e}")
+        return
     periodo, horizonte_def = fc.info_frecuencia(freq)
-    st.caption(f"Frecuencia detectada: **{freq}** · {len(serie)} puntos · periodo estacional {periodo}")
+    st.caption(f"Frecuencia detectada: **{freq}** · {len(serie)} puntos · periodo estacional {periodo}"
+               + (f" · remuestreada a {info_serie['remuestreo']}" if info_serie["remuestreo"] else ""))
+    if info_serie["pct_interpolado"] > fc.AVISO_INTERPOLADO:
+        st.warning(f"El {info_serie['pct_interpolado']:.0%} de los puntos son interpolados (hueco máximo: "
+                   f"{info_serie['max_hueco']} periodos). Las predicciones se apoyan en datos inventados.")
     horizonte = st.slider("Horizonte (periodos a predecir)", 1, max(horizonte_def * 4, 10), horizonte_def)
 
     if st.button("Entrenar y predecir", type="primary"):
         ss.auditoria.registrar("ml", "tipo_problema",
                                {"target": target, "confirmado": "forecasting", "fecha": col_fecha})
         prog = barra_progreso()
-        ev = fc.evaluar(serie, freq, prog)
-        prog(0.8, f"{ev['ganador']} con toda la serie")
-        modelo, futuro = fc.reentrenar_y_predecir(serie, freq, ev["ganador"], ev["estacionalidad"], horizonte)
+        try:
+            ev = fc.evaluar(serie, freq, prog)
+            prog(0.8, f"{ev['ganador']} con toda la serie")
+            modelo, futuro = fc.reentrenar_y_predecir(serie, freq, ev["ganador"], ev["estacionalidad"],
+                                                      horizonte)
+        except Exception as e:  # noqa: BLE001
+            fallo("forecasting", e)
+            return
         prog(1.0, "listo")
         carpeta, tabla_pred = ss.auditoria.nuevo_entrenamiento(target)
         ruta = fc.guardar_modelo(modelo, ev["ganador"], carpeta)
@@ -278,6 +328,7 @@ def ml_forecasting(df, target):
         db.guardar_tabla(pred_df, tabla_pred)
         ss.auditoria.registrar("ml", "forecasting", {
             "target": target, "fecha": col_fecha, "frecuencia": freq, "puntos": len(serie),
+            "serie": info_serie,
             "estacionalidad": ev["estacionalidad"], "n_test": ev["n_test"],
             "comparativa_test": ev["tabla"].to_dict("records"), "ganador": ev["ganador"],
             "supera_referencia": ev["supera_referencia"], "mejora_vs_referencia": ev["mejora_vs_referencia"],

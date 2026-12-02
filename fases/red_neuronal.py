@@ -5,7 +5,9 @@ Se guarda en formato nativo .keras (no .h5).
 """
 import os
 
-os.environ.setdefault("KERAS_BACKEND", "torch")  # antes de importar keras
+# Se fuerza (no setdefault): un KERAS_BACKEND=tensorflow del entorno o ~/.keras/keras.json
+# haría fallar el import, porque TensorFlow no está instalado.
+os.environ["KERAS_BACKEND"] = "torch"  # antes de importar keras
 
 from pathlib import Path  # noqa: E402
 
@@ -69,7 +71,7 @@ class RedNeuronal:
     def predict(self, X: pd.DataFrame) -> np.ndarray:
         salida = self.modelo.predict(self.prep.transform(X).astype("float32"), verbose=0)
         if self.tipo == "regresion":
-            return salida.ravel() * self.y_std + self.y_media
+            return salida.ravel().astype("float64") * self.y_std + self.y_media  # float32 pierde precisión
         return self.clases[salida.argmax(axis=1)]
 
     # --- persistencia: .keras para la red, joblib para el preprocesado ---
@@ -93,10 +95,14 @@ class RedNeuronal:
 
 def evaluar_red(X_tr: pd.DataFrame, y_tr: pd.Series, tipo: str, cv) -> tuple[dict, RedNeuronal]:
     """CV con los mismos folds que los clásicos."""
-    scores = []
-    for idx_tr, idx_val in cv.split(X_tr, y_tr):
-        red = RedNeuronal(tipo, ml.preprocesador(X_tr)).fit(X_tr.iloc[idx_tr], y_tr.iloc[idx_tr])
-        scores.append(ml.puntuar(tipo, y_tr.iloc[idx_val], red.predict(X_tr.iloc[idx_val])))
+    scores, error = [], None
+    try:
+        for idx_tr, idx_val in cv.split(X_tr, y_tr):
+            red = RedNeuronal(tipo, ml.preprocesador(X_tr)).fit(X_tr.iloc[idx_tr], y_tr.iloc[idx_tr])
+            scores.append(ml.puntuar(tipo, y_tr.iloc[idx_val], red.predict(X_tr.iloc[idx_val])))
+    except Exception as e:  # noqa: BLE001 - se informa en la tabla en vez de romper el entrenamiento
+        scores, error = [], str(e)[:200]
     fila = {"modelo": "Red neuronal (Keras)", "familia": "red neuronal",
-            "cv_media": float(np.mean(scores)), "cv_std": float(np.std(scores))}
+            "cv_media": float(np.mean(scores)) if scores else np.nan,
+            "cv_std": float(np.std(scores)) if scores else np.nan, "error": error}
     return fila, RedNeuronal(tipo, ml.preprocesador(X_tr))

@@ -15,6 +15,9 @@ def entrenar_supervisado(df: pd.DataFrame, target: str, tipo: str, incluir_red: 
     3. El mejor (que no sea la referencia) se entrena en train y se evalúa una sola vez en test."""
     X, y, particion = ml.preparar_xy(df, target)
     X_tr, X_te, y_tr, y_te, cv = ml.separar(X, y, tipo, particion)
+    if len(X_tr) < 2 * ml.N_FOLDS or len(X_te) == 0:
+        raise ValueError(f"Hay {len(X_tr)} filas de train y {len(X_te)} de test con objetivo: hacen falta "
+                         f"al menos {2 * ml.N_FOLDS} en train y alguna en test.")
 
     aviso = (lambda f, n: progreso(f * (0.8 if incluir_red else 1), n)) if progreso else None
     tabla, modelos = ml.evaluar_clasicos(X_tr, y_tr, tipo, cv, aviso)
