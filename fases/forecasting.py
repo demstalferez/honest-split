@@ -14,6 +14,7 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from core.auditoria import ruta_relativa
 import pmdarima as pm
 from sklearn.metrics import mean_absolute_error, root_mean_squared_error
 from statsmodels.tsa.seasonal import STL
@@ -287,4 +288,4 @@ def guardar_modelo(modelo, ganador: str, carpeta: Path) -> str:
     else:
         ruta = carpeta / f"{ganador.lower()}.joblib"
         joblib.dump(modelo, ruta)
-    return str(ruta)
+    return ruta_relativa(ruta)

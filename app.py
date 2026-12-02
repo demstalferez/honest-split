@@ -8,7 +8,7 @@ import plotly.express as px
 import streamlit as st
 
 from core import db, fuentes
-from core.auditoria import Auditoria
+from core.auditoria import Auditoria, ruta_relativa
 from fases import eda, ml, particion
 from fases import preprocesamiento as pre
 
@@ -68,7 +68,7 @@ def cargar(tabla: str, origen: dict | None = None) -> None:
         ss.pop(k, None)
     df = db.leer_tabla(tabla)
     ss.tabla = tabla
-    procedencia = {"base_datos": str(db.RUTA_DB), "tabla": tabla}
+    procedencia = {"base_datos": ruta_relativa(db.RUTA_DB), "tabla": tabla}
     if origen:
         procedencia["importado_de"] = origen
     ss.auditoria = Auditoria(nombre=tabla, origen=procedencia)

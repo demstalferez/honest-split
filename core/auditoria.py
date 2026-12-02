@@ -67,6 +67,16 @@ class Auditoria:
         os.replace(temporal, self.ruta)
 
 
+def ruta_relativa(ruta) -> str:
+    """Ruta relativa al proyecto: la absoluta revelaría el usuario del sistema (/Users/<nombre>/...)
+    en el JSON y en la app."""
+    ruta = Path(ruta).resolve()
+    try:
+        return str(ruta.relative_to(RAIZ))
+    except ValueError:
+        return ruta.name
+
+
 def huella(df: pd.DataFrame) -> dict:
     """Identifica exactamente unos datos: si el hash coincide, son los mismos valores."""
     h = pd.util.hash_pandas_object(df, index=True).to_numpy()
@@ -82,7 +92,7 @@ def entorno() -> dict:
             versiones[lib] = metadata.version(lib)
         except metadata.PackageNotFoundError:
             versiones[lib] = None
-    return {"python": platform.python_version(), "sistema": platform.platform(),
+    return {"python": platform.python_version(), "sistema": f"{platform.system()} {platform.machine()}",
             "librerias": versiones, "git": _git(), "semillas": _semillas()}
 
 

@@ -12,24 +12,38 @@ __pycache__/
 .ruff_cache/
 .ipynb_checkpoints/
 
-# Datos locales (la base SQLite es de cada usuario)
-data/*.db
-data/*.sqlite
-data/*.sqlite3
-data/*.db-journal
+# Datos locales: solo se suben el script y los datasets de ejemplo (sintéticos).
+# Cualquier archivo real que se deje en data/ (CSV, Excel, Parquet, la SQLite) queda fuera.
+data/*
+!data/.gitkeep
+!data/cargar_demo.py
+!data/clientes.csv
+!data/ventas_mensuales.csv
+*.db
+*.sqlite
+*.sqlite3
 
 # Salidas de experimentos: JSON de auditoría, modelos (.joblib, .keras, .np) y predicciones
-experimentos/*.json
-experimentos/*/
+experimentos/*
+!experimentos/.gitkeep
+*.joblib
+*.keras
+*.np
+*.tmp
+*.log
 
 # Restos de NeuralProphet / PyTorch Lightning si se ejecuta fuera de la app
 lightning_logs/
 .lr_find_*.ckpt
 *.ckpt
 
+# Claude Code: worktrees de agentes y ajustes locales
+.claude/
+
 # Secretos y configuración local
 .env
 .env.*
+!.env.example
 .streamlit/secrets.toml
 
 # Sistema y editores

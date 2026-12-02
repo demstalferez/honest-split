@@ -39,7 +39,7 @@ def listar_tablas(ruta: Path = RUTA_DB) -> list[str]:
 
 def leer_tabla(tabla: str, ruta: Path = RUTA_DB) -> pd.DataFrame:
     if tabla not in listar_tablas(ruta):  # el nombre se valida antes de usarlo en el SQL
-        raise ValueError(f"La tabla '{tabla}' no existe en {ruta}")
+        raise ValueError(f"La tabla '{tabla}' no existe en {Path(ruta).name}")
     with conectar(ruta) as con:
         return convertir_tipos(pd.read_sql_query(f"SELECT * FROM {_citar(tabla)}", con))
 

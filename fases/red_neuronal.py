@@ -31,6 +31,7 @@ from sklearn.model_selection import train_test_split  # noqa: E402
 from sklearn.utils.class_weight import compute_class_weight  # noqa: E402
 
 from fases import ml  # noqa: E402
+from core.auditoria import ruta_relativa  # noqa: E402
 from fases import transformaciones as tr  # noqa: E402
 
 # Un MLP pequeño no gana nada con muchos hilos: solo añaden sobrecarga
@@ -157,7 +158,7 @@ class RedNeuronal:
         joblib.dump({"tipo": self.tipo, "prep": self.prep, "clases": self.clases,
                      "y_media": self.y_media, "y_std": self.y_std, "transf_y": self.transf_y,
                      "ajuste_y": self.ajuste_y, "smearing": self.smearing, "historia": self.historia}, ruta_prep)
-        return {"red": str(ruta_red), "preprocesado": str(ruta_prep)}
+        return {"red": ruta_relativa(ruta_red), "preprocesado": ruta_relativa(ruta_prep)}
 
     @classmethod
     def cargar(cls, carpeta: Path, nombre: str = "red_neuronal") -> "RedNeuronal":

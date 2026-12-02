@@ -5,6 +5,7 @@ import joblib
 import pandas as pd
 
 from fases import ml
+from core.auditoria import ruta_relativa
 from fases.red_neuronal import RedNeuronal, evaluar_red
 
 
@@ -53,4 +54,4 @@ def guardar_modelo(modelo, carpeta: Path) -> dict:
     carpeta.mkdir(parents=True, exist_ok=True)
     ruta = carpeta / "modelo.joblib"
     joblib.dump(modelo, ruta, compress=3)  # un RF de 100k filas pasaba de 700 MB
-    return {"modelo": str(ruta)}
+    return {"modelo": ruta_relativa(ruta)}
