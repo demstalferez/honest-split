@@ -177,6 +177,49 @@ Improvement points, roughly ordered by impact. Contributions should respect the 
 - [ ] Packaging: Dockerfile, deployment guide, and authentication if exposed beyond localhost.
 - [ ] Verified SSL certificates for MySQL (currently encrypted without certificate verification).
 
+### Findings from a hands-on test session
+
+These come from using the app end to end in the browser: `clientes` for classification, `ventas_mensuales` for forecasting.
+
+**Phase 1 · Preprocessing**
+- [ ] The data preview takes the whole screen and captures the mouse scroll. Show a compact preview (about 5 rows) inside an expander, with a profile per column: type, % nulls, unique values.
+- [ ] The internal column `__particion` appears in previews and in the column count ("6 columns"). Hide it from the user.
+- [ ] The target defaults to the first column (`edad`). Suggest a likely target (the last column, binary columns, names such as *target/y/label*) and show the class balance or distribution before the user fixes it.
+- [ ] Once fixed, the target and split cannot be changed without reloading. Add a "Change target" action.
+- [ ] When the table has a date column, the temporal split is not suggested and the default stays "random". Suggest it automatically.
+- [ ] The distribution check prints raw values (`Normal: True`, a p-value with 17 decimals, `ZSCORE`). Round the numbers, use plain language and show a histogram with the outlier bounds drawn on it.
+- [ ] Outliers are reviewed one column at a time. Add an overview table of every column with its suggested method, the number of outliers and a recommended action.
+- [ ] For time series, plain IQR/Z-score ignores trend and seasonality. Detect outliers on STL residuals instead.
+- [ ] **KNN imputation that is no better than chance goes unnoticed.** In the test session `region` had a validation error of about 0.70 with 4 classes, roughly what random guessing gives. Compare against a mode/median baseline, fall back to it (or to an explicit "unknown" category) when KNN does not beat it, and say so in the app.
+- [ ] After imputing, show what changed (number of values filled per column, distribution before and after), not just "No nulls".
+- [ ] When loading another table, the warning says unsaved work will be discarded even though everything was saved. Word it according to the actual state.
+- [ ] When returning to a phase, the page keeps the scroll position of the previous one. Scroll to the top.
+
+**Phase 2 · EDA**
+- [ ] **Perfectly correlated features (`ingreso`/`gasto`, r = 1.00) produce no warning.** Flag near-duplicate or collinear features (|r| > 0.95, VIF) and suggest dropping one of them.
+- [ ] Add target-oriented views: each feature against the target, and the class balance.
+- [ ] Add a summary table (types, nulls, statistics) before the plots.
+- [ ] Icon names leak as text in expanders (`keyboard_arrow_down`) for screen readers and text extraction. Check the accessibility labels.
+
+**Phase 3 · ML**
+- [ ] The problem type is shown with technical wording (`clasificacion` without the accent, "'abandona' es object"). Use plain labels.
+- [ ] A table with only a date column and a numeric target, split by time, gets *regression* as the suggestion. Suggest *forecasting* in that case.
+- [ ] The progress bar reaches about 80% before the neural network starts, and the network takes most of the time. Weight the bar by expected cost and show an estimated time.
+- [ ] Near-ties are reported as clear wins (logistic regression 0.7935 vs neural network 0.7904, with a standard deviation of 0.06; NeuralProphet 3.56 vs SARIMA 3.72 on a single split). Mark the models that are statistically tied and prefer the simplest one.
+- [ ] The CV vs test gap (F1 0.79 → 0.71) gets no comment. Explain it, or warn when it is large.
+- [ ] Minority-class recall is low (0.48 for "si") and nothing points it out. Offer decision-threshold tuning and a precision-recall curve.
+- [ ] The results table shows noise columns (`error` = None, `mejor_epoca_por_fold`, a 0..n index). Show only what matters and move the details to an expander.
+- [ ] Show feature importance for the winner and a download button for the predictions and the model.
+- [ ] Forecasting: the frequency is shown as a pandas code (`MS`), the STL and ACF values are unrounded, and the ARIMA parameters appear as raw JSON. Show "monthly", round the numbers and format the parameters.
+- [ ] Forecasting: plot the series before training, and draw prediction intervals.
+- [ ] Forecasting: the test is 20% of the series (17 points) while the horizon is 12. Align the test window with the horizon.
+
+**Audit and general**
+- [ ] The audit page is a raw JSON tree. Add a readable timeline of the steps, a list of past experiments, and buttons to download and compare them.
+- [ ] Mixed languages: the Streamlit widgets show English text ("Upload", "200MB per file") inside a Spanish UI.
+- [ ] The current table's preview stays visible under the "Upload file" option, which is confusing. Show it only after a new file is chosen.
+- [ ] The sidebar says "Pipeline". Use the app name (honest-split) and add a short "how it works" onboarding on the first screen.
+
 ### Usability
 - [ ] UX redesign: guided step-by-step flow, progress indicators and clearer explanations of each decision.
 - [ ] English UI (i18n); the UI and code are currently in Spanish.
