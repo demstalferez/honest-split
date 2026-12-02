@@ -1,7 +1,39 @@
-__pycache__/
-*.pyc
+# Entornos virtuales
 .venv/
+venv/
+env/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Datos locales (la base SQLite es de cada usuario)
 data/*.db
 data/*.sqlite
+data/*.sqlite3
+data/*.db-journal
+
+# Salidas de experimentos: JSON de auditoría, modelos (.joblib, .keras, .np) y predicciones
 experimentos/*.json
 experimentos/*/
+
+# Restos de NeuralProphet / PyTorch Lightning si se ejecuta fuera de la app
+lightning_logs/
+.lr_find_*.ckpt
+*.ckpt
+
+# Secretos y configuración local
+.env
+.env.*
+.streamlit/secrets.toml
+
+# Sistema y editores
+.DS_Store
+.idea/
+.vscode/
+*.swp
