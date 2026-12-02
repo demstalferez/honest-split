@@ -14,3 +14,9 @@ neuralprophet>=0.8
 # Redes neuronales: Keras 3 sobre PyTorch (KERAS_BACKEND=torch)
 torch>=2.2,<2.6  # NeuralProphet no soporta torch.load(weights_only=True), por defecto desde 2.6
 keras>=3.5
+# Fuentes de datos (core/fuentes.py): BD remotas de solo lectura y archivos Excel
+sqlalchemy>=2.0,<3        # engine y URL.create (oculta la contraseña al imprimir)
+psycopg[binary]>=3.1      # PostgreSQL
+pymysql>=1.1              # MySQL / MariaDB (puro Python)
+openpyxl>=3.1             # Excel .xlsx
+xlrd>=2.0                 # Excel .xls (formato antiguo)
