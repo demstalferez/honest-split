@@ -15,13 +15,42 @@ from fases import preprocesamiento as pre
 st.set_page_config(page_title="Pipeline de datos", layout="wide")
 ss = st.session_state
 
+# Streamlit borra el estado de los widgets que no se pintan (al cambiar de fase la selección volvía
+# al primer valor). Reasignarlos al inicio de cada ejecución los conserva. Convención: key="w_...".
+for _k in [k for k in ss.keys() if str(k).startswith("w_")]:
+    ss[_k] = ss[_k]
+
+
+def opciones_validas(key: str, opciones: list) -> list:
+    """Si el valor recordado de un widget ya no es una opción (otra tabla, otras columnas), se olvida."""
+    if key in ss and ss[key] not in opciones:
+        del ss[key]
+    return opciones
+
+
+def cambiar_datos(nuevo: pd.DataFrame) -> None:
+    """Único punto donde cambian los datos activos: sube la versión (invalida resultados de ML
+    calculados con datos anteriores) y los marca como no guardados."""
+    ss.df = nuevo
+    ss.version = ss.get("version", 0) + 1
+    ss.sin_guardar = True
+
+
+def clave_resultado(**extra) -> tuple:
+    """Un resultado de ML solo se muestra si coincide experimento, versión de datos y parámetros."""
+    return (ss.auditoria.id, ss.get("version", 0), *sorted(extra.items()))
+
 
 # ---------- Barra lateral ----------
 st.sidebar.title("Pipeline")
 fase = st.sidebar.radio("Fase", ["1 · Preprocesamiento", "2 · EDA", "3 · Machine Learning", "Auditoría"])
 
 if "auditoria" in ss:
-    st.sidebar.caption(f"Experimento: `{ss.auditoria.id}`")
+    st.sidebar.caption(f"Tabla: **{ss.tabla}** · experimento `{ss.auditoria.id}`")
+    if ss.get("sin_guardar"):
+        st.sidebar.warning("Cambios sin guardar en `datos_limpios`")
+    elif ss.get("guardado"):
+        st.sidebar.success(f"Guardado en `{db.TABLA_LIMPIA}`")
 
 
 def requiere_datos() -> bool:
@@ -32,6 +61,17 @@ def requiere_datos() -> bool:
 
 
 # ---------- Fase 1 ----------
+def cargar(tabla: str) -> None:
+    """Nuevo experimento: se limpia todo el estado del anterior (resultados, codos, config)."""
+    for k in ("config", "codos", "res_sup", "res_fc", "confirmar_carga", "guardado"):
+        ss.pop(k, None)
+    df = db.leer_tabla(tabla)
+    ss.tabla = tabla
+    ss.auditoria = Auditoria(nombre=tabla, origen={"base_datos": str(db.RUTA_DB), "tabla": tabla})
+    cambiar_datos(df)
+    ss.auditoria.registrar("preprocesamiento", "carga", {"tabla": tabla}, df=df)
+
+
 def fase_preprocesamiento():
     st.header("Fase 1 · Preprocesamiento")
 
@@ -39,18 +79,27 @@ def fase_preprocesamiento():
         st.warning(f"No existe la base de datos en `{db.RUTA_DB}`.")
         return
     tablas = [t for t in db.listar_tablas()
-              if t != db.TABLA_LIMPIA and not t.startswith("predicciones_")]
+              if t != db.TABLA_LIMPIA and not t.startswith(db.PREFIJO_PREDICCIONES)]
     if not tablas:
         st.warning(f"La base de datos `{db.RUTA_DB.name}` no tiene tablas que cargar.")
         return
-    tabla = st.selectbox("Tabla de origen", tablas)
+    tabla = st.selectbox("Tabla de origen", opciones_validas("w_tabla", tablas), key="w_tabla")
+    hay_trabajo = "auditoria" in ss and len(ss.auditoria.pasos) > 1
     if st.button("Cargar datos", type="primary"):
-        ss.df = db.leer_tabla(tabla)
-        ss.auditoria = Auditoria(nombre=tabla)
-        ss.codos = {}
-        ss.pop("config", None)
-        ss.auditoria.registrar("preprocesamiento", "carga",
-                               {"tabla": tabla, "filas": len(ss.df), "columnas": list(ss.df.columns)})
+        if hay_trabajo and not ss.get("confirmar_carga"):
+            ss.confirmar_carga = True  # primer clic: pedir confirmación
+        else:
+            cargar(tabla)
+    if ss.get("confirmar_carga"):
+        st.warning(f"Cargar empieza un experimento nuevo y se descarta el trabajo sin guardar de "
+                   f"**{ss.tabla}** (su JSON de auditoría se conserva).")
+        c1, c2 = st.columns(2)
+        if c1.button("Sí, descartar y cargar"):
+            cargar(tabla)
+            st.rerun()
+        if c2.button("Cancelar"):
+            ss.confirmar_carga = False
+            st.rerun()
     if not requiere_datos():
         return
 
@@ -65,17 +114,20 @@ def fase_preprocesamiento():
                    "nulos aprenden solo de train, y el objetivo nunca se usa para reparar otras columnas. "
                    "Así las métricas de la Fase 3 sobre test son honestas.")
         fechas = ml.columnas_fecha(df)
-        target = st.selectbox("Variable objetivo", [c for c in df.columns if c not in fechas])
+        target = st.selectbox("Variable objetivo", opciones_validas(
+            "w_target", [c for c in df.columns if c not in fechas]), key="w_target")
         sin_fecha = "(ninguna: corte aleatorio)"
         col_fecha = st.selectbox("Corte temporal por fecha (para forecasting o datos ordenados en el tiempo)",
                                  [sin_fecha, *fechas])
         if st.button("Fijar objetivo y corte", type="primary"):
             col_fecha = None if col_fecha == sin_fecha else col_fecha
             sug = ml.sugerir_problema(df, target)
-            ss.df[particion.COL_PARTICION], detalle = particion.crear_particion(
+            nuevo = df.copy()
+            nuevo[particion.COL_PARTICION], detalle = particion.crear_particion(
                 df, target, col_fecha, estratificar=sug["sugerencia"] == "clasificacion")
+            cambiar_datos(nuevo)
             ss.config = {"target": target, "col_fecha": col_fecha}
-            ss.auditoria.registrar("preprocesamiento", "particion", detalle)
+            ss.auditoria.registrar("preprocesamiento", "particion", detalle, df=nuevo)
             st.rerun()
         return
     cfg = ss.config
@@ -97,7 +149,7 @@ def fase_preprocesamiento():
     if not numericas:
         st.write("No hay columnas numéricas continuas.")
     else:
-        col = st.selectbox("Columna", numericas)
+        col = st.selectbox("Columna", opciones_validas("w_col_outliers", numericas), key="w_col_outliers")
         dist = pre.comprobar_distribucion(df.loc[train, col])
         st.write(f"Normal: **{dist['normal']}** · p-valor Shapiro: {dist['p_valor']} · "
                  f"asimetría: {dist['asimetria']} → sugerido **{dist['metodo_sugerido'].upper()}**")
@@ -121,13 +173,17 @@ def fase_preprocesamiento():
         acciones = [a for a in pre.ACCIONES_OUTLIERS if not (a == "recortar" and limites is None)]
         accion = st.radio("Acción", acciones, horizontal=True)
         if st.button("Aplicar a outliers"):
-            antes = len(df)
-            ss.df = pre.tratar_outliers(df, col, mascara, accion, limites, train)
-            ss.auditoria.registrar("preprocesamiento", "outliers",
-                                   {"columna": col, "distribucion": dist, "metodo": metodo,
-                                    "limites": limites, "n_outliers": int(mascara.sum()),
-                                    "n_outliers_train": int((mascara & train).sum()), "accion": accion,
-                                    "filas_eliminadas": antes - len(ss.df)})
+            # Isolation Forest es multivariante: la marca no pertenece a la columna elegida
+            columna = "iforest" if metodo == "isolation_forest" else col
+            nuevo = pre.tratar_outliers(df, columna, mascara, accion, limites, train)
+            eliminadas = df.index.difference(nuevo.index)
+            cambiar_datos(nuevo)
+            ss.auditoria.registrar("preprocesamiento", "outliers", {
+                "columna": columna, "columnas_evaluadas": feats if metodo == "isolation_forest" else [col],
+                "distribucion": dist, "metodo": metodo, "limites": limites,
+                "n_outliers": int(mascara.sum()), "n_outliers_train": int((mascara & train).sum()),
+                "accion": accion, "filas_eliminadas": len(eliminadas),
+                "indices_eliminados": eliminadas.tolist()[:1000]}, df=nuevo)
             st.rerun()
 
     # --- Nulos ---
@@ -143,9 +199,10 @@ def fase_preprocesamiento():
             st.caption("«descartar»: la columna no tiene ningún valor en train y se eliminará.")
         if st.button("Imputar nulos"):
             with st.spinner("Buscando k por la regla del codo..."):
-                ss.df, ss.codos = pre.imputar_nulos(ss.df, plan, particion.mascara_train(ss.df), excluir)
+                nuevo, ss.codos = pre.imputar_nulos(ss.df, plan, particion.mascara_train(ss.df), excluir)
+            cambiar_datos(nuevo)
             ss.auditoria.registrar("preprocesamiento", "nulos",
-                                   {"plan": plan.to_dict("records"), "knn": ss.codos})
+                                   {"plan": plan.to_dict("records"), "detalle": ss.codos}, df=nuevo)
             st.rerun()
     for col, c in ss.get("codos", {}).items():
         if "ks" in c:
@@ -160,10 +217,29 @@ def fase_preprocesamiento():
     # --- Guardar ---
     st.subheader("Resultado final")
     if st.button(f"Guardar en tabla `{db.TABLA_LIMPIA}`", type="primary"):
-        db.guardar_tabla(ss.df)
-        ss.auditoria.registrar("preprocesamiento", "guardado",
-                               {"tabla": db.TABLA_LIMPIA, "filas": len(ss.df)})
+        guardar()
+        st.rerun()
+    if ss.get("guardado") and not ss.get("sin_guardar"):
         st.success("Guardado. Listo para EDA y ML.")
+
+
+def guardar() -> None:
+    db.guardar_tabla(ss.df)
+    ss.sin_guardar, ss.guardado = False, True
+    ss.auditoria.registrar("preprocesamiento", "guardado", {"tabla": db.TABLA_LIMPIA}, df=ss.df)
+
+
+def aviso_sin_guardar(bloquear: bool) -> bool:
+    """El esquema dice que el resultado GUARDADO pasa a EDA y ML. Devuelve True si se puede seguir."""
+    if not ss.get("sin_guardar"):
+        return True
+    st.warning(f"Hay cambios de la Fase 1 sin guardar en `{db.TABLA_LIMPIA}`."
+               + (" Guárdalos antes de entrenar para que el modelo use exactamente lo guardado." if bloquear
+                  else " Estás viendo los datos en proceso."))
+    if st.button("Guardar ahora"):
+        guardar()
+        st.rerun()
+    return not bloquear
 
 
 # ---------- Fase 2 ----------
@@ -171,6 +247,7 @@ def fase_eda():
     st.header("Fase 2 · EDA")
     if not requiere_datos():
         return
+    aviso_sin_guardar(bloquear=False)
     df = ss.df.drop(columns=[particion.COL_PARTICION], errors="ignore")
     st.dataframe(eda.resumen(df), width="stretch")
 
@@ -192,6 +269,8 @@ def fase_ml():
     df = ss.df
     if "config" not in ss:
         st.info("Primero fija el objetivo y el corte train/test en la Fase 1.")
+        return
+    if not aviso_sin_guardar(bloquear=True):
         return
     target = ss.config["target"]
     st.write(f"Variable objetivo: **{target}** (fijada en la Fase 1 junto con el corte train/test)")
@@ -220,7 +299,9 @@ def ml_supervisado(df, target, tipo, sug):
     nombre_metrica = ml.metrica(tipo)[0]
     st.caption(f"Test reservado {ml.TEST_SIZE:.0%} · CV {ml.N_FOLDS} folds · "
                f"selección por {nombre_metrica} ({'menor' if ml.mejor_es_menor(tipo) else 'mayor'} es mejor)")
-    incluir_red = st.checkbox("Incluir red neuronal (Keras)", value=True)
+    ss.setdefault("w_incluir_red", True)
+    incluir_red = st.checkbox("Incluir red neuronal (Keras)", key="w_incluir_red")
+    clave = clave_resultado(target=target, tipo=tipo, incluir_red=incluir_red)
 
     if st.button("Entrenar y comparar", type="primary"):
         from fases import entrenamiento  # carga Keras/PyTorch solo al entrenar
@@ -234,17 +315,18 @@ def ml_supervisado(df, target, tipo, sug):
         carpeta, r["tabla_predicciones"] = ss.auditoria.nuevo_entrenamiento(target)
         r["rutas"] = entrenamiento.guardar_modelo(r["modelo"], carpeta)
         db.guardar_tabla(r["predicciones"], r["tabla_predicciones"])
+        r["clave"] = clave
         ss.auditoria.registrar("ml", "entrenamiento", {
             "tipo": tipo, "target": target, "metrica": r["metrica"], "tamanos": r["tamanos"],
             "comparativa_cv": r["tabla"].to_dict("records"), "ganador": r["ganador"],
             "particion": r["particion"], "supera_referencia": r["supera_referencia"],
             "mejora_vs_referencia": r["mejora_vs_referencia"],
             "metricas_test": r["metricas_test"], "modelo_guardado": r["rutas"],
-            "tabla_predicciones": r["tabla_predicciones"]})
+            "tabla_predicciones": r["tabla_predicciones"]}, df=df)
         ss.res_sup = r
 
     r = ss.get("res_sup")
-    if not r or r["target"] != target or r["tipo"] != tipo:
+    if not r or r["clave"] != clave:  # resultados de otros datos / parámetros: no se muestran
         return
     st.subheader(f"Ganador: {r['ganador']}")
     if r.get("supera_referencia") is False:
@@ -272,7 +354,8 @@ def ml_supervisado(df, target, tipo, sug):
 def ml_forecasting(df, target):
     from fases import forecasting as fc  # statsmodels/pmdarima solo si se usa
     fechas = ml.columnas_fecha(df.drop(columns=[target]))
-    col_fecha = ss.config["col_fecha"] or st.selectbox("Columna de fecha (índice)", fechas)
+    col_fecha = ss.config["col_fecha"] or st.selectbox(
+        "Columna de fecha (índice)", opciones_validas("w_col_fecha", fechas), key="w_col_fecha")
     if not ss.config["col_fecha"]:
         st.warning("El corte de la Fase 1 fue aleatorio: la reparación de nulos pudo usar información "
                    "del tramo final de la serie. Para forecasting, fija un corte temporal en la Fase 1.")
@@ -281,15 +364,17 @@ def ml_forecasting(df, target):
         st.warning(f"Hay {repetidas} filas con una fecha ya repetida (p. ej. varias tiendas o productos por "
                    f"fecha). Elige cómo convertirlas en una sola serie.")
         modo = st.radio("Fechas repetidas", ["sumar (ventas, unidades)", "promediar (precios, temperaturas)",
-                                             "filtrar una sola serie"], horizontal=True)
+                                             "filtrar una sola serie"], horizontal=True, key="w_modo_repetidas")
         if modo.startswith("filtrar"):
             cats = [c for c in df.columns if c not in (target, col_fecha, particion.COL_PARTICION)
                     and not pd.api.types.is_numeric_dtype(df[c]) and df[c].nunique() <= 200]
             if not cats:
                 st.info("No hay columnas categóricas por las que filtrar; se suman.")
             else:
-                col_f = st.selectbox("Columna", cats)
-                filtro = (col_f, st.selectbox("Valor", sorted(df[col_f].dropna().unique(), key=str)))
+                col_f = st.selectbox("Columna", opciones_validas("w_filtro_col", cats), key="w_filtro_col")
+                valores = sorted(df[col_f].dropna().unique(), key=str)
+                filtro = (col_f, st.selectbox("Valor", opciones_validas("w_filtro_valor", valores),
+                                              key="w_filtro_valor"))
         agregacion = "media" if modo.startswith("promediar") else "suma"
     try:
         serie, freq, info_serie = fc.preparar_serie(df, col_fecha, target, agregacion, filtro)
@@ -303,6 +388,8 @@ def ml_forecasting(df, target):
         st.warning(f"El {info_serie['pct_interpolado']:.0%} de los puntos son interpolados (hueco máximo: "
                    f"{info_serie['max_hueco']} periodos). Las predicciones se apoyan en datos inventados.")
     horizonte = st.slider("Horizonte (periodos a predecir)", 1, max(horizonte_def * 4, 10), horizonte_def)
+    clave = clave_resultado(target=target, col_fecha=col_fecha, agregacion=agregacion,
+                            filtro=str(filtro), horizonte=horizonte)
 
     if st.button("Entrenar y predecir", type="primary"):
         ss.auditoria.registrar("ml", "tipo_problema",
@@ -332,12 +419,12 @@ def ml_forecasting(df, target):
             "estacionalidad": ev["estacionalidad"], "n_test": ev["n_test"],
             "comparativa_test": ev["tabla"].to_dict("records"), "ganador": ev["ganador"],
             "supera_referencia": ev["supera_referencia"], "mejora_vs_referencia": ev["mejora_vs_referencia"],
-            "horizonte": horizonte, "modelo_guardado": ruta, "tabla_predicciones": tabla_pred})
+            "horizonte": horizonte, "modelo_guardado": ruta, "tabla_predicciones": tabla_pred}, df=df)
         ss.res_fc = {**ev, "target": target, "serie": serie, "futuro": futuro, "ruta": ruta,
-                     "tabla_pred": tabla_pred}
+                     "tabla_pred": tabla_pred, "clave": clave}
 
     r = ss.get("res_fc")
-    if not r or r["target"] != target:
+    if not r or r["clave"] != clave:  # otra serie, agregación, horizonte o datos: no se muestra
         return
     e = r["estacionalidad"]
     st.subheader(f"Ganador: {r['ganador']}")

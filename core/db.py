@@ -1,41 +1,71 @@
 """Acceso a la base SQLite local."""
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 
 import pandas as pd
 
 RUTA_DB = Path(__file__).resolve().parent.parent / "data" / "datos.db"
 TABLA_LIMPIA = "datos_limpios"
+PREFIJO_PREDICCIONES = "predicciones_"
+MINIMO_CONVERSION = 0.9  # % de valores que deben parecer número / fecha para convertir la columna
+_PATRON_FECHA = r"^\d{4}-\d{1,2}(-\d{1,2})?([ T]\d{1,2}:\d{2}(:\d{2}(\.\d+)?)?)?(Z|[+-]\d{2}:?\d{2})?$"
 
 
-def conectar(ruta: Path = RUTA_DB) -> sqlite3.Connection:
-    return sqlite3.connect(ruta)
+@contextmanager
+def conectar(ruta: Path = RUTA_DB):
+    """Conexión que hace commit (o rollback si hay error) y SE CIERRA al salir.
+
+    `with sqlite3.connect(...)` solo gestiona la transacción: la conexión queda abierta,
+    y con varias pestañas escribiendo a la vez aparece "database is locked"."""
+    con = sqlite3.connect(ruta)
+    try:
+        with con:
+            yield con
+    finally:
+        con.close()
+
+
+def _citar(nombre: str) -> str:
+    """Identificador SQL entre comillas (una comilla doble en el nombre se duplica)."""
+    return '"' + nombre.replace('"', '""') + '"'
 
 
 def listar_tablas(ruta: Path = RUTA_DB) -> list[str]:
     with conectar(ruta) as con:
-        filas = con.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()
-    return [f[0] for f in filas]
+        cursor = con.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+        return [fila[0] for fila in cursor.fetchall()]
 
 
 def leer_tabla(tabla: str, ruta: Path = RUTA_DB) -> pd.DataFrame:
-    if tabla not in listar_tablas(ruta):
+    if tabla not in listar_tablas(ruta):  # el nombre se valida antes de usarlo en el SQL
         raise ValueError(f"La tabla '{tabla}' no existe en {ruta}")
     with conectar(ruta) as con:
-        return convertir_fechas(pd.read_sql_query(f'SELECT * FROM "{tabla}"', con))
+        return convertir_tipos(pd.read_sql_query(f"SELECT * FROM {_citar(tabla)}", con))
 
 
-def convertir_fechas(df: pd.DataFrame, minimo: float = 0.9) -> pd.DataFrame:
-    """SQLite guarda las fechas como texto: se convierten las columnas de texto
-    en las que al menos el 90 % de los valores son fechas ISO."""
+def convertir_tipos(df: pd.DataFrame) -> pd.DataFrame:
+    """SQLite guarda números y fechas a veces como texto. Se convierten las columnas de texto
+    en las que al menos el 90 % de los valores son números, o fechas ISO (AAAA-MM[-DD][ hh:mm]).
+
+    Se exige el guion para no tomar como fecha un año suelto ("2019") o un código ("20240101").
+    Las fechas con zona horaria (incluso mezclando +01:00 y +02:00) se pasan a UTC sin zona."""
     df = df.copy()
     for col in df.select_dtypes(include="object"):
         valores = df[col].dropna()
         if valores.empty:
             continue
-        fechas = pd.to_datetime(valores, format="ISO8601", errors="coerce")
-        if fechas.notna().mean() >= minimo:
-            df[col] = pd.to_datetime(df[col], format="ISO8601", errors="coerce")
+        numeros = pd.to_numeric(valores, errors="coerce")
+        if numeros.notna().mean() >= MINIMO_CONVERSION:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+            continue
+        texto = valores.astype(str).str.strip()
+        if texto.str.match(_PATRON_FECHA).mean() < MINIMO_CONVERSION:
+            continue
+        con_zona = texto.str.contains(r"(?:Z|[+-]\d{2}:?\d{2})$").any()
+        fechas = pd.to_datetime(df[col], format="ISO8601", errors="coerce", utc=con_zona)
+        if fechas.notna().sum() >= MINIMO_CONVERSION * len(valores):
+            df[col] = fechas.dt.tz_localize(None) if con_zona else fechas
     return df
 
 
