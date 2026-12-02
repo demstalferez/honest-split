@@ -117,9 +117,69 @@ All internal documentation is in Spanish, under [`docs/`](docs/README.md):
 - [Design decisions (ADR log)](docs/decisiones.md), [History](docs/historial.md)
 - **AI agents and contributors:** read [`docs/guia_para_ias.md`](docs/guia_para_ias.md) first. It lists the invariants that must not break (no leakage, the baseline never wins, `.keras` only, credentials never persisted, and others) and step-by-step recipes for extending the app.
 
-## Status and roadmap
+## Status
 
-- **Done:** honest metrics with no leakage (block A), robustness fixes (B), app state and reproducible audit (C), loading from files and remote PostgreSQL/MySQL, and the first part of the **rigor and performance** block (D): cardinality-aware encoding, skewness transforms, robust Z-score, an averaged elbow rule and revised neural-network early stopping.
-- **Next (block D, part 2):** rolling-origin forecasting validation with MASE and prediction intervals, NeuralProphet AR-Net, and a faster EDA on large datasets.
-- **Untested:** connections to a real PostgreSQL/MySQL server (the logic is tested against SQLite and against closed ports).
-- **Not planned yet:** RNN/LSTM models.
+This repository is meant as a **template and reference architecture**: fork it and extend it. What is in place: honest metrics with no leakage, robustness fixes, app state and a reproducible audit trail, loading from files and from remote PostgreSQL/MySQL, cardinality-aware encoding, skewness transforms, robust Z-score, an averaged elbow rule and revised neural-network early stopping. The full history is in [`docs/historial.md`](docs/historial.md).
+
+## TODO
+
+Improvement points, roughly ordered by impact. Contributions should respect the invariants in [`docs/guia_para_ias.md`](docs/guia_para_ias.md): no leakage, fit on train only, and the baseline always shown.
+
+### Feature selection
+- [ ] Feature-selection step before training, fitted inside each CV fold (never on the full data):
+  - Filter methods: variance threshold, mutual information, correlation with the target.
+  - Wrapper/embedded methods: L1 (Lasso / logistic L1), RFE-CV, permutation importance.
+- [ ] Multicollinearity check (VIF, highly correlated pairs) with a warning and an optional drop.
+- [ ] Leakage detector: flag features that are suspiciously predictive on their own (for example a single-feature AUC close to 1) or that are only known after the target.
+- [ ] Feature importance and explainability for the winner: permutation importance, SHAP values, partial dependence plots.
+
+### Testing and quality
+- [ ] Automated test suite with `pytest`:
+  - Unit tests per module (`fases/`, `core/`).
+  - Property-based tests with `hypothesis` for preprocessing (no NaN left, train-only fitting, dtypes preserved).
+  - End-to-end tests with `streamlit.testing.v1.AppTest`.
+- [ ] Explicit **leakage regression tests**: a change that lets test rows influence any fit must fail CI.
+- [ ] Integration tests against real PostgreSQL/MySQL servers (Docker / testcontainers). These connections are currently untested.
+- [ ] CI on GitHub Actions: lint (`ruff`), type checking (`mypy`), tests, and a dependency vulnerability scan (`pip-audit`).
+- [ ] `pyproject.toml` with locked dependencies (`uv lock`) and pre-commit hooks.
+
+### Modelling
+- [ ] Hyperparameter tuning with nested CV (Optuna or `RandomizedSearchCV`) on the top models, with a time budget.
+- [ ] Stronger gradient boosting: LightGBM / XGBoost / CatBoost (CatBoost handles categoricals natively).
+- [ ] Stacking / voting ensembles of the best models.
+- [ ] Probability calibration (`CalibratedClassifierCV`) and decision-threshold tuning for imbalanced problems, plus precision-recall curves.
+- [ ] Cost-sensitive metrics chosen by the user (for example the cost of a false negative versus a false positive).
+- [ ] Confidence intervals for the test metrics (bootstrap) and statistical comparison of models (for example a corrected paired t-test across folds).
+- [ ] Group-aware and time-aware CV (`GroupKFold`, `TimeSeriesSplit`) when rows are not independent.
+- [ ] Multicollinearity-aware imputation: IterativeImputer (MICE) as an alternative to KNN.
+
+### Forecasting
+- [ ] Rolling-origin (expanding-window) validation with the test size equal to the horizon, plus the MASE metric.
+- [ ] Prediction intervals (ARIMA `return_conf_int`, NeuralProphet quantiles) drawn as bands.
+- [ ] NeuralProphet AR-Net (`n_lags`, `n_forecasts`), and reusing the ARIMA order on refit instead of a new `auto_arima` run.
+- [ ] Exogenous regressors (SARIMAX, NeuralProphet future regressors), holidays and calendar features.
+- [ ] More models: ETS / Theta, LightGBM on lag features, and sequence models (LSTM / TCN).
+- [ ] Multiple series (hierarchical / global models).
+
+### Data quality and EDA
+- [ ] Data validation with a schema (`pandera` / Great Expectations): types, ranges, uniqueness, allowed categories.
+- [ ] Duplicate-row detection and handling.
+- [ ] Profiling report and target-oriented EDA (relationship of each feature with the target, class balance).
+- [ ] Scalable EDA: sampling for plots, column pagination, `st.cache_data`.
+- [ ] Text and datetime feature engineering (TF-IDF, cyclical encodings of month and weekday).
+
+### MLOps and production
+- [ ] Experiment tracking with MLflow, alongside the JSON audit trail.
+- [ ] Model registry and versioning; batch prediction on new data that reuses the saved pipeline.
+- [ ] Data and prediction drift monitoring (PSI, KS tests) with Evidently.
+- [ ] Model card generated from the audit trail: data, metrics, limitations and intended use.
+- [ ] Fairness checks across sensitive groups (`fairlearn`).
+- [ ] Packaging: Dockerfile, deployment guide, and authentication if exposed beyond localhost.
+- [ ] Verified SSL certificates for MySQL (currently encrypted without certificate verification).
+
+### Usability
+- [ ] UX redesign: guided step-by-step flow, progress indicators and clearer explanations of each decision.
+- [ ] English UI (i18n); the UI and code are currently in Spanish.
+- [ ] Export a full PDF/HTML report of an experiment.
+- [ ] Re-run an experiment from its audit JSON (one-click reproducibility).
+- [ ] Faster neural network training (currently 3–4 minutes for about 1,500 rows with 5-fold CV).
