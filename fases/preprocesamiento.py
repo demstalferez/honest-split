@@ -1,0 +1,192 @@
+"""Fase 1: preprocesamiento y reparación (distribución, outliers y nulos)."""
+import numpy as np
+import pandas as pd
+from scipy import stats
+from sklearn.ensemble import IsolationForest
+from sklearn.model_selection import train_test_split
+from sklearn.neighbors import KNeighborsClassifier, KNeighborsRegressor
+from sklearn.preprocessing import StandardScaler
+
+UMBRAL_NULOS = 0.06  # por columna
+ACCIONES_OUTLIERS = ("recortar", "eliminar", "marcar", "ignorar")
+
+
+# ---------- Distribución ----------
+def comprobar_distribucion(serie: pd.Series, alfa: float = 0.05) -> dict:
+    """Decide si la columna es aproximadamente normal y qué método de outliers conviene."""
+    x = serie.dropna()
+    if len(x) < 8:
+        return {"normal": False, "p_valor": None, "asimetria": None, "metodo_sugerido": "iqr"}
+    muestra = x.sample(min(len(x), 5000), random_state=0)  # Shapiro no escala bien
+    p = float(stats.shapiro(muestra).pvalue)
+    normal = p > alfa
+    return {"normal": normal, "p_valor": p, "asimetria": float(x.skew()),
+            "metodo_sugerido": "zscore" if normal else "iqr"}
+
+
+# ---------- Outliers ----------
+def limites_outliers(serie: pd.Series, metodo: str) -> tuple[float, float]:
+    x = serie.dropna()
+    if metodo == "iqr":
+        q1, q3 = x.quantile([0.25, 0.75])
+        iqr = q3 - q1
+        return float(q1 - 1.5 * iqr), float(q3 + 1.5 * iqr)
+    if metodo == "zscore":
+        media, std = x.mean(), x.std()
+        return float(media - 3 * std), float(media + 3 * std)
+    raise ValueError(f"Método desconocido: {metodo}")
+
+
+def detectar_outliers(serie: pd.Series, metodo: str) -> pd.Series:
+    """Máscara booleana de outliers univariantes (IQR o Z-score)."""
+    bajo, alto = limites_outliers(serie, metodo)
+    return (serie < bajo) | (serie > alto)
+
+
+def detectar_outliers_isolation_forest(df: pd.DataFrame, columnas: list[str],
+                                       contaminacion: float | str = "auto") -> pd.Series:
+    """Máscara de outliers multivariantes. Las filas con nulos no se evalúan (False)."""
+    datos = df[columnas].dropna()
+    mascara = pd.Series(False, index=df.index)
+    if datos.empty:
+        return mascara
+    modelo = IsolationForest(contamination=contaminacion, random_state=0)
+    mascara.loc[datos.index] = modelo.fit_predict(datos) == -1
+    return mascara
+
+
+def tratar_outliers(df: pd.DataFrame, columna: str, mascara: pd.Series, accion: str,
+                    limites: tuple[float, float] | None = None) -> pd.DataFrame:
+    """Aplica la acción que el usuario eligió en la app."""
+    df = df.copy()
+    if accion == "recortar":
+        if limites is None:
+            raise ValueError("Recortar necesita límites (no disponible con Isolation Forest)")
+        df[columna] = df[columna].clip(*limites)
+    elif accion == "eliminar":
+        df = df.loc[~mascara]
+    elif accion == "marcar":
+        df[f"{columna}_outlier"] = mascara
+    elif accion != "ignorar":
+        raise ValueError(f"Acción desconocida: {accion}")
+    return df
+
+
+# ---------- Nulos ----------
+K_MAX = 20            # rango de k que se prueba en la regla del codo
+FRACCION_VALIDACION = 0.2
+
+
+def _es_numerica(serie: pd.Series) -> bool:
+    return pd.api.types.is_numeric_dtype(serie) and not pd.api.types.is_bool_dtype(serie)
+
+
+def plan_nulos(df: pd.DataFrame) -> pd.DataFrame:
+    """Para cada columna con nulos: porcentaje y estrategia según el umbral del 6 %.
+
+    < 6 %  → media / mediana (numérica) o moda (categórica)
+    >= 6 % → KNN: regresor en numéricas, clasificador (voto de vecinos) en categóricas,
+             para no concentrar todos los huecos en una sola categoría.
+    """
+    filas = []
+    for col in df.columns:
+        pct = df[col].isna().mean()
+        if pct == 0:
+            continue
+        numerica = _es_numerica(df[col])
+        if pct < UMBRAL_NULOS:
+            estrategia = _estadistico_simple(df[col]) if numerica else "moda"
+        else:
+            estrategia = "knn_regresion" if numerica else "knn_clasificacion"
+        filas.append({"columna": col, "pct_nulos": round(pct * 100, 2), "estrategia": estrategia})
+    return pd.DataFrame(filas, columns=["columna", "pct_nulos", "estrategia"])
+
+
+def _estadistico_simple(serie: pd.Series) -> str:
+    """Media si es simétrica; mediana si está sesgada."""
+    return "media" if abs(serie.skew()) < 0.5 else "mediana"
+
+
+def _matriz_features(df: pd.DataFrame, objetivo: str) -> pd.DataFrame:
+    """Resto de columnas como features: numéricas escaladas, categóricas one-hot.
+    Los nulos de las features se rellenan provisionalmente (solo para medir distancias)."""
+    otras = df.drop(columns=[objetivo])
+    num = [c for c in otras.columns if _es_numerica(otras[c])]
+    cat = [c for c in otras.columns if c not in num and not pd.api.types.is_datetime64_any_dtype(otras[c])]
+    partes = []
+    if num:
+        x = otras[num].fillna(otras[num].median())
+        partes.append(pd.DataFrame(StandardScaler().fit_transform(x), columns=num, index=df.index))
+    if cat:
+        partes.append(pd.get_dummies(otras[cat].astype("string"), dtype=float))
+    return pd.concat(partes, axis=1) if partes else pd.DataFrame(index=df.index)
+
+
+def _modelo_knn(numerica: bool, k: int):
+    return KNeighborsRegressor(n_neighbors=k) if numerica else KNeighborsClassifier(n_neighbors=k)
+
+
+def _punto_codo(ks: list[int], errores: list[float]) -> int:
+    """Regla del codo: el punto más alejado de la recta que une el primero y el último.
+
+    Se aplica sobre el mínimo acumulado del error: si a partir de cierto k el error sube,
+    esos k no cuentan como mejora y el codo no puede caer ahí."""
+    x = np.asarray(ks, dtype=float)
+    y = np.minimum.accumulate(np.asarray(errores, dtype=float))
+    if len(x) < 3 or np.ptp(y) == 0:
+        return int(x[np.argmin(errores)])
+    xn, yn = (x - x.min()) / np.ptp(x), (y - y.min()) / np.ptp(y)
+    a, b = np.array([xn[0], yn[0]]), np.array([xn[-1], yn[-1]])
+    v = b - a
+    d = np.abs(v[0] * (yn - a[1]) - v[1] * (xn - a[0])) / np.linalg.norm(v)
+    return int(x[np.argmax(d)])
+
+
+def elegir_k_codo(X: pd.DataFrame, y: pd.Series, numerica: bool) -> dict:
+    """Oculta un % de valores conocidos, prueba k = 1..K_MAX y mide el error de imputarlos.
+    Error: RMSE normalizado (numérica) o tasa de fallo (categórica)."""
+    X_tr, X_val, y_tr, y_val = train_test_split(X, y, test_size=FRACCION_VALIDACION, random_state=0)
+    ks = list(range(1, min(K_MAX, len(X_tr)) + 1))
+    errores = []
+    for k in ks:
+        pred = _modelo_knn(numerica, k).fit(X_tr, y_tr).predict(X_val)
+        if numerica:
+            err = float(np.sqrt(np.mean((pred - y_val.to_numpy()) ** 2)) / (y.std() or 1))
+        else:
+            err = float(np.mean(pred != y_val.to_numpy()))
+        errores.append(err)
+    return {"k": _punto_codo(ks, errores), "ks": ks, "errores": errores}
+
+
+def imputar_knn(df: pd.DataFrame, col: str) -> tuple[pd.Series, dict]:
+    numerica = _es_numerica(df[col])
+    X = _matriz_features(df, col)
+    nulos = df[col].isna()
+    if X.shape[1] == 0 or (~nulos).sum() < 10:
+        # sin features o pocos datos: no hay vecindad posible
+        relleno = df[col].median() if numerica else df[col].mode().iloc[0]
+        return df[col].fillna(relleno), {"fallback": "mediana" if numerica else "moda"}
+    y = df.loc[~nulos, col] if numerica else df.loc[~nulos, col].astype(str)
+    codo = elegir_k_codo(X[~nulos], y, numerica)
+    modelo = _modelo_knn(numerica, codo["k"]).fit(X[~nulos], y)
+    serie = df[col].copy()
+    serie.loc[nulos] = modelo.predict(X[nulos])
+    return serie, codo
+
+
+def imputar_nulos(df: pd.DataFrame, plan: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Devuelve el df imputado y el detalle por columna (curvas del codo) para la auditoría."""
+    df = df.copy()
+    detalle = {}
+    for _, fila in plan.iterrows():
+        col, est = fila["columna"], fila["estrategia"]
+        if est == "media":
+            df[col] = df[col].fillna(df[col].mean())
+        elif est == "mediana":
+            df[col] = df[col].fillna(df[col].median())
+        elif est == "moda":
+            df[col] = df[col].fillna(df[col].mode().iloc[0])
+    # KNN al final, para que use como features las columnas ya reparadas
+    for col in plan.loc[plan["estrategia"].str.startswith("knn"), "columna"]:
+        df[col], detalle[col] = imputar_knn(df, col)
+    return df, detalle

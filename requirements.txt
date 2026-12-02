@@ -1,0 +1,16 @@
+# Python 3.12. NeuralProphet exige numpy <2, y eso arrastra los pins de abajo
+numpy>=1.26,<2
+pyarrow>=17,<24  # pyarrow 24+ (Streamlit) exige numpy 2
+streamlit>=1.40
+pandas>=2.2,<3  # NeuralProphet usa Series.view, eliminado en pandas 3
+scipy>=1.11
+scikit-learn>=1.5
+plotly>=5.24
+joblib>=1.4
+# Forecasting
+statsmodels>=0.14
+pmdarima>=2.0
+neuralprophet>=0.8
+# Redes neuronales: Keras 3 sobre PyTorch (KERAS_BACKEND=torch)
+torch>=2.2,<2.6  # NeuralProphet no soporta torch.load(weights_only=True), por defecto desde 2.6
+keras>=3.5

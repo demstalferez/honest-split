@@ -1,0 +1,264 @@
+"""App Streamlit: pipeline por fases (Preprocesamiento → EDA → ML).
+
+Ejecutar:  streamlit run app.py
+"""
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import streamlit as st
+
+from core import db
+from core.auditoria import Auditoria
+from fases import eda, ml
+from fases import preprocesamiento as pre
+
+st.set_page_config(page_title="Pipeline de datos", layout="wide")
+ss = st.session_state
+
+
+# ---------- Barra lateral ----------
+st.sidebar.title("Pipeline")
+fase = st.sidebar.radio("Fase", ["1 · Preprocesamiento", "2 · EDA", "3 · Machine Learning", "Auditoría"])
+
+if "auditoria" in ss:
+    st.sidebar.caption(f"Experimento: `{ss.auditoria.id}`")
+
+
+def requiere_datos() -> bool:
+    if "df" not in ss:
+        st.info("Primero carga una tabla en la Fase 1.")
+        return False
+    return True
+
+
+# ---------- Fase 1 ----------
+def fase_preprocesamiento():
+    st.header("Fase 1 · Preprocesamiento")
+
+    if not db.RUTA_DB.exists():
+        st.warning(f"No existe la base de datos en `{db.RUTA_DB}`.")
+        return
+    tablas = [t for t in db.listar_tablas()
+              if t != db.TABLA_LIMPIA and not t.startswith("predicciones_")]
+    tabla = st.selectbox("Tabla de origen", tablas)
+    if st.button("Cargar datos", type="primary"):
+        ss.df = db.leer_tabla(tabla)
+        ss.auditoria = Auditoria(nombre=tabla)
+        ss.codos = {}
+        ss.auditoria.registrar("preprocesamiento", "carga",
+                               {"tabla": tabla, "filas": len(ss.df), "columnas": list(ss.df.columns)})
+    if not requiere_datos():
+        return
+
+    df = ss.df
+    st.dataframe(df.head(50), width="stretch")
+    st.caption(f"{len(df)} filas · {df.shape[1]} columnas")
+
+    # --- Outliers ---
+    st.subheader("Outliers")
+    numericas = eda.tipos_variables(df)["numericas"]
+    if not numericas:
+        st.write("No hay columnas numéricas.")
+    else:
+        col = st.selectbox("Columna", numericas)
+        dist = pre.comprobar_distribucion(df[col])
+        st.write(f"Normal: **{dist['normal']}** · p-valor Shapiro: {dist['p_valor']} · "
+                 f"asimetría: {dist['asimetria']} → sugerido **{dist['metodo_sugerido'].upper()}**")
+
+        metodos = ["iqr", "zscore", "isolation_forest"]
+        metodo = st.radio("Método", metodos, index=metodos.index(dist["metodo_sugerido"]), horizontal=True)
+        limites = None
+        if metodo == "isolation_forest":
+            mascara = pre.detectar_outliers_isolation_forest(df, numericas)
+        else:
+            limites = pre.limites_outliers(df[col], metodo)
+            mascara = pre.detectar_outliers(df[col], metodo)
+        st.write(f"Outliers detectados: **{int(mascara.sum())}**" +
+                 (f" · límites: {limites[0]:.3f} – {limites[1]:.3f}" if limites else ""))
+
+        acciones = [a for a in pre.ACCIONES_OUTLIERS if not (a == "recortar" and limites is None)]
+        accion = st.radio("Acción", acciones, horizontal=True)
+        if st.button("Aplicar a outliers"):
+            ss.df = pre.tratar_outliers(df, col, mascara, accion, limites)
+            ss.auditoria.registrar("preprocesamiento", "outliers",
+                                   {"columna": col, "distribucion": dist, "metodo": metodo,
+                                    "limites": limites, "n_outliers": int(mascara.sum()), "accion": accion})
+            st.rerun()
+
+    # --- Nulos ---
+    st.subheader(f"Nulos (umbral {pre.UMBRAL_NULOS:.0%} por columna)")
+    plan = pre.plan_nulos(ss.df)
+    if plan.empty:
+        st.success("No hay nulos.")
+    else:
+        st.dataframe(plan, width="stretch")
+        if st.button("Imputar nulos"):
+            with st.spinner("Buscando k por la regla del codo..."):
+                ss.df, ss.codos = pre.imputar_nulos(ss.df, plan)
+            ss.auditoria.registrar("preprocesamiento", "nulos",
+                                   {"plan": plan.to_dict("records"), "knn": ss.codos})
+            st.rerun()
+    for col, c in ss.get("codos", {}).items():
+        if "ks" in c:
+            fig = px.line(x=c["ks"], y=c["errores"], markers=True,
+                          labels={"x": "k", "y": "error de validación"},
+                          title=f"Regla del codo · {col} → k = {c['k']}")
+            fig.add_vline(x=c["k"], line_dash="dash")
+            st.plotly_chart(fig, width="stretch")
+        else:
+            st.caption(f"{col}: sin vecindad posible, se usó {c['fallback']}")
+
+    # --- Guardar ---
+    st.subheader("Resultado final")
+    if st.button(f"Guardar en tabla `{db.TABLA_LIMPIA}`", type="primary"):
+        db.guardar_tabla(ss.df)
+        ss.auditoria.registrar("preprocesamiento", "guardado",
+                               {"tabla": db.TABLA_LIMPIA, "filas": len(ss.df)})
+        st.success("Guardado. Listo para EDA y ML.")
+
+
+# ---------- Fase 2 ----------
+def fase_eda():
+    st.header("Fase 2 · EDA")
+    if not requiere_datos():
+        return
+    df = ss.df
+    st.dataframe(eda.resumen(df), width="stretch")
+
+    tipos = eda.tipos_variables(df)
+    for nombre, cols in tipos.items():
+        if cols:
+            with st.expander(f"{nombre.capitalize()} ({len(cols)})", expanded=nombre == "numericas"):
+                for c in cols:
+                    st.plotly_chart(eda.grafico(df, c), width="stretch")
+    if len(tipos["numericas"]) > 1:
+        st.plotly_chart(eda.grafico_correlacion(df, tipos["numericas"]), width="stretch")
+
+
+# ---------- Fase 3 ----------
+def fase_ml():
+    st.header("Fase 3 · Machine Learning")
+    if not requiere_datos():
+        return
+    df = ss.df
+    target = st.selectbox("Variable objetivo", df.columns)
+    sug = ml.sugerir_problema(df, target)
+    st.write(f"Sugerencia: **{sug['sugerencia']}** ({sug['motivo']})")
+    tipo = st.radio("Confirma el tipo de problema", sug["opciones"],
+                    index=sug["opciones"].index(sug["sugerencia"]), horizontal=True)
+    if tipo == "forecasting":
+        ml_forecasting(df, target)
+    else:
+        ml_supervisado(df, target, tipo, sug)
+
+
+def barra_progreso():
+    barra = st.progress(0.0)
+    return lambda f, nombre: barra.progress(min(f, 1.0), text=f"Entrenando: {nombre}")
+
+
+def ml_supervisado(df, target, tipo, sug):
+    nombre_metrica = ml.metrica(tipo)[0]
+    st.caption(f"Test reservado {ml.TEST_SIZE:.0%} · CV {ml.N_FOLDS} folds · "
+               f"selección por {nombre_metrica} ({'menor' if ml.mejor_es_menor(tipo) else 'mayor'} es mejor)")
+    incluir_red = st.checkbox("Incluir red neuronal (Keras)", value=True)
+
+    if st.button("Entrenar y comparar", type="primary"):
+        from fases import entrenamiento  # carga Keras/PyTorch solo al entrenar
+        ss.auditoria.registrar("ml", "tipo_problema", {"target": target, "sugerido": sug, "confirmado": tipo})
+        with st.spinner("Validación cruzada..."):
+            r = entrenamiento.entrenar_supervisado(df, target, tipo, incluir_red, barra_progreso())
+        carpeta, r["tabla_predicciones"] = ss.auditoria.nuevo_entrenamiento(target)
+        r["rutas"] = entrenamiento.guardar_modelo(r["modelo"], carpeta)
+        db.guardar_tabla(r["predicciones"], r["tabla_predicciones"])
+        ss.auditoria.registrar("ml", "entrenamiento", {
+            "tipo": tipo, "target": target, "metrica": r["metrica"], "tamanos": r["tamanos"],
+            "comparativa_cv": r["tabla"].to_dict("records"), "ganador": r["ganador"],
+            "metricas_test": r["metricas_test"], "modelo_guardado": r["rutas"],
+            "tabla_predicciones": r["tabla_predicciones"]})
+        ss.res_sup = r
+
+    r = ss.get("res_sup")
+    if not r or r["target"] != target or r["tipo"] != tipo:
+        return
+    st.subheader(f"Ganador: {r['ganador']}")
+    st.dataframe(r["tabla"].rename(columns={"cv_media": f"{r['metrica']} (CV)", "cv_std": "desv."}),
+                 width="stretch")
+    st.write("**Test (20 % reservado):** " +
+             " · ".join(f"{k}: {v:.4f}" for k, v in r["metricas_test"].items()))
+    p = r["predicciones"]
+    if tipo == "regresion":
+        fig = px.scatter(p, x="real", y="prediccion", title="Real vs predicción (test)")
+        lo, hi = p[["real", "prediccion"]].min().min(), p[["real", "prediccion"]].max().max()
+        fig.add_shape(type="line", x0=lo, y0=lo, x1=hi, y1=hi, line_dash="dash")
+    else:
+        matriz = pd.crosstab(p["real"], p["prediccion"])
+        fig = px.imshow(matriz, text_auto=True, title="Matriz de confusión (test)",
+                        labels={"x": "predicción", "y": "real"})
+    st.plotly_chart(fig, width="stretch")
+    st.caption(f"Modelo: {', '.join(f'`{v}`' for v in r['rutas'].values())} · "
+               f"predicciones en la tabla `{r['tabla_predicciones']}`")
+
+
+def ml_forecasting(df, target):
+    from fases import forecasting as fc  # statsmodels/pmdarima solo si se usa
+    col_fecha = st.selectbox("Columna de fecha (índice)", ml.columnas_fecha(df.drop(columns=[target])))
+    serie, freq = fc.preparar_serie(df, col_fecha, target)
+    periodo, horizonte_def = fc.info_frecuencia(freq)
+    st.caption(f"Frecuencia detectada: **{freq}** · {len(serie)} puntos · periodo estacional {periodo}")
+    horizonte = st.slider("Horizonte (periodos a predecir)", 1, max(horizonte_def * 4, 10), horizonte_def)
+
+    if st.button("Entrenar y predecir", type="primary"):
+        ss.auditoria.registrar("ml", "tipo_problema",
+                               {"target": target, "confirmado": "forecasting", "fecha": col_fecha})
+        prog = barra_progreso()
+        ev = fc.evaluar(serie, freq, prog)
+        prog(0.8, f"{ev['ganador']} con toda la serie")
+        modelo, futuro = fc.reentrenar_y_predecir(serie, freq, ev["ganador"], ev["estacionalidad"], horizonte)
+        prog(1.0, "listo")
+        carpeta, tabla_pred = ss.auditoria.nuevo_entrenamiento(target)
+        ruta = fc.guardar_modelo(modelo, ev["ganador"], carpeta)
+        test = ev["test"]
+        pred_df = pd.concat([
+            pd.DataFrame({"fecha": test.index, "real": test.to_numpy(),
+                          "prediccion": ev["predicciones_test"][ev["ganador"]], "tramo": "test"}),
+            pd.DataFrame({"fecha": futuro.index, "real": np.nan, "prediccion": futuro.to_numpy(),
+                          "tramo": "futuro"})])
+        db.guardar_tabla(pred_df, tabla_pred)
+        ss.auditoria.registrar("ml", "forecasting", {
+            "target": target, "fecha": col_fecha, "frecuencia": freq, "puntos": len(serie),
+            "estacionalidad": ev["estacionalidad"], "n_test": ev["n_test"],
+            "comparativa_test": ev["tabla"].to_dict("records"), "ganador": ev["ganador"],
+            "horizonte": horizonte, "modelo_guardado": ruta, "tabla_predicciones": tabla_pred})
+        ss.res_fc = {**ev, "target": target, "serie": serie, "futuro": futuro, "ruta": ruta,
+                     "tabla_pred": tabla_pred}
+
+    r = ss.get("res_fc")
+    if not r or r["target"] != target:
+        return
+    e = r["estacionalidad"]
+    st.subheader(f"Ganador: {r['ganador']}")
+    st.write(f"Estacional: **{e['estacional']}** · fuerza STL {e['fuerza_stl']} · ACF(lag {e['periodo']}) "
+             f"{e['acf_periodo']}" + (f" · {e['motivo']}" if e.get("motivo") else ""))
+    st.dataframe(r["tabla"], width="stretch")
+    fig = px.line(x=r["serie"].index, y=r["serie"].to_numpy(), labels={"x": "fecha", "y": r["target"]},
+                  title="Serie, predicción en test y horizonte")
+    for nombre, pred in r["predicciones_test"].items():
+        fig.add_scatter(x=r["test"].index, y=pred, name=f"{nombre} (test)", line_dash="dot")
+    fig.add_scatter(x=r["futuro"].index, y=r["futuro"].to_numpy(), name=f"{r['ganador']} (futuro)")
+    st.plotly_chart(fig, width="stretch")
+    st.caption(f"Modelo: `{r['ruta']}` · predicciones en la tabla `{r['tabla_pred']}`")
+
+
+# ---------- Auditoría ----------
+def ver_auditoria():
+    st.header("Memoria del experimento")
+    if "auditoria" not in ss:
+        st.info("Aún no hay experimento.")
+        return
+    st.caption(f"Archivo: `{ss.auditoria.ruta}`")
+    st.json(ss.auditoria.datos)
+
+
+{"1 · Preprocesamiento": fase_preprocesamiento, "2 · EDA": fase_eda,
+ "3 · Machine Learning": fase_ml, "Auditoría": ver_auditoria}[fase]()
