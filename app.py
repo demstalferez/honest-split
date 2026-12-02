@@ -12,7 +12,7 @@ from core.auditoria import Auditoria, ruta_relativa
 from fases import eda, ml, particion
 from fases import preprocesamiento as pre
 
-st.set_page_config(page_title="Pipeline de datos", layout="wide")
+st.set_page_config(page_title="honest-split", layout="wide")
 ss = st.session_state
 
 # Streamlit borra el estado de los widgets que no se pintan (al cambiar de fase la selección volvía
